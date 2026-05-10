@@ -1,0 +1,22 @@
+[package]
+name = "ruddy-reading-companion"
+version = "0.1.0"
+description = "A local-first desktop reading companion."
+authors = ["Ruddy"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+rfd = "0.15"
+roxmltree = "0.20"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+zip = "2"
