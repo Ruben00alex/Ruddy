@@ -109,6 +109,18 @@ Depth: Medium
 - The app should avoid becoming a generic productivity dashboard in the MVP.
 - Pomodoro and goals should remain visually secondary while reading.
 - The reading surface should stay calm and focused.
+- Do not over-polish the reader before the study workflow exists. The app should first make one book useful end-to-end: read, track a session, and use the companion against the current context.
+
+## Revised Implementation Priority
+
+The current reader is functional enough to move forward. The next work should prioritize the learning workflow over library polish.
+
+1. Sessions and goals.
+2. Companion foundation.
+3. Minimal notes and generated review artifacts.
+4. Reader and library polish.
+
+Reader/library features such as table of contents, covers, metadata cleanup, and deep library management should wait until sessions and companion workflows are working for one imported book.
 
 ## Open Questions
 
@@ -181,27 +193,43 @@ Remaining later work:
 
 ### Phase 3: Reading Session Tools
 
-Status: Not started.
+Status: Next.
 
 Goals:
 
-- Add Pomodoro timer.
-- Add session start/pause/finish flow.
-- Add reading goal creation.
-- Track session progress.
-- Persist Pomodoro blocks and reading sessions.
+- Replace the mock Pomodoro with a real ticking timer.
+- Add session start, pause, resume, reset, and finish flow.
+- Tie the active session to the current book.
+- Track session duration, start/end timestamps, start/end reading progress, and completed Pomodoro blocks.
+- Persist reading sessions and Pomodoro blocks in SQLite.
+- Show active session state in the Session view and reader control panel.
+- Add a simple finish-session confirmation.
+
+Initial data additions:
+
+- `reading_sessions`
+- `pomodoro_blocks`
+
+Implementation notes:
+
+- Keep this scoped to the current selected book.
+- Do not build advanced analytics yet.
+- Do not require full library management before this works.
+- Treat goals as lightweight in this pass: read for target minutes, continue current book, and finish current section/book later.
 
 ### Phase 4: Chat Companion
 
-Status: Not started.
+Status: Planned after Phase 3.
 
 Goals:
 
-- Add chat UI with context/mode/depth controls.
-- Connect to OpenRouter.
-- Send selected chapter/session context to the model.
-- Store messages locally.
-- Save useful outputs as notes or generated reviews.
+- Extract readable context from the current EPUB location or section.
+- Add OpenRouter configuration and API key storage.
+- Wire companion modes for summarize, explain, quiz me, and extract key ideas.
+- Send current book/location/session context to the model.
+- Store message threads and messages locally.
+- Scope companion responses to the current book/current reader location first.
+- Save useful outputs as notes or generated reviews in a later minimal artifact pass.
 
 ### Phase 5: Review And Progress Views
 
