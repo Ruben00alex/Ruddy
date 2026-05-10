@@ -19,6 +19,18 @@ export type EpubSection = {
   title: string;
 };
 
+export type ReaderTheme = "dark" | "monochrome" | "sepia" | "matrix";
+
+export type ReaderFont = "serif" | "sans" | "friendly";
+
+export type ReaderSettings = {
+  theme: ReaderTheme;
+  font: ReaderFont;
+  textSize: number;
+  lineHeight: number;
+  pageWidth: number;
+};
+
 export type ReadingGoal = {
   id: string;
   label: string;

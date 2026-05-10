@@ -29,6 +29,7 @@ body {
 
 button,
 select,
+input,
 textarea {
   font: inherit;
 }
@@ -40,6 +41,11 @@ select {
   background: #19221f;
   color: #e7ece8;
   cursor: pointer;
+}
+
+input[type="range"] {
+  width: 100%;
+  accent-color: #df8558;
 }
 
 button:disabled {
@@ -338,6 +344,21 @@ select:hover {
 
 .control-field select {
   width: 100%;
+}
+
+.reader-customization {
+  display: grid;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid #2b3833;
+  border-bottom: 1px solid #2b3833;
+}
+
+.range-value {
+  justify-self: end;
+  color: #e7ece8;
+  font-size: 0.78rem;
+  font-weight: 800;
 }
 
 .reader-page,

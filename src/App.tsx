@@ -8,6 +8,9 @@ import type {
   CompanionMessage,
   CompanionMode,
   PomodoroState,
+  ReaderFont,
+  ReaderSettings,
+  ReaderTheme,
   ReadingGoal
 } from "./types";
 
@@ -43,29 +46,107 @@ const modes: CompanionMode[] = [
 ];
 
 const depths: CompanionDepth[] = ["Short", "Medium", "Detailed"];
-const readerThemeCss = `
+const defaultReaderSettings: ReaderSettings = {
+  theme: "dark",
+  font: "serif",
+  textSize: 20,
+  lineHeight: 1.65,
+  pageWidth: 760
+};
+
+const readerThemePresets: Record<
+  ReaderTheme,
+  {
+    background: string;
+    text: string;
+    heading: string;
+    link: string;
+    scheme: "dark" | "light";
+  }
+> = {
+  dark: {
+    background: "#121715",
+    text: "#e5e1d8",
+    heading: "#f0ece4",
+    link: "#9fd7c1",
+    scheme: "dark"
+  },
+  monochrome: {
+    background: "#101010",
+    text: "#eeeeee",
+    heading: "#ffffff",
+    link: "#cfcfcf",
+    scheme: "dark"
+  },
+  sepia: {
+    background: "#efe0c3",
+    text: "#342719",
+    heading: "#20170e",
+    link: "#775026",
+    scheme: "light"
+  },
+  matrix: {
+    background: "#020805",
+    text: "#79ff9c",
+    heading: "#b7ffc8",
+    link: "#31d87a",
+    scheme: "dark"
+  }
+};
+
+const readerFontStacks: Record<ReaderFont, string> = {
+  serif: 'Georgia, "Times New Roman", serif',
+  sans: 'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  friendly:
+    '"Comic Sans MS", "Trebuchet MS", "Segoe UI Rounded", Verdana, Arial, ui-sans-serif, system-ui, sans-serif'
+};
+
+function loadReaderSettings(): ReaderSettings {
+  try {
+    const raw = window.localStorage.getItem("ruddy.readerSettings");
+    if (!raw) return defaultReaderSettings;
+    return { ...defaultReaderSettings, ...JSON.parse(raw) };
+  } catch {
+    return defaultReaderSettings;
+  }
+}
+
+function buildReaderThemeCss(settings: ReaderSettings) {
+  const theme = readerThemePresets[settings.theme];
+  const font = readerFontStacks[settings.font];
+
+  return `
   :root {
-    color-scheme: dark !important;
-    --theme-bg-color: #121715;
-    background: #121715 !important;
-    color: #e5e1d8 !important;
+    color-scheme: ${theme.scheme} !important;
+    --theme-bg-color: ${theme.background};
+    background: ${theme.background} !important;
+    color: ${theme.text} !important;
   }
 
   html,
   body {
-    background: #121715 !important;
-    color: #e5e1d8 !important;
+    background: ${theme.background} !important;
+    color: ${theme.text} !important;
   }
 
   body {
-    line-height: 1.65 !important;
+    font-family: ${font} !important;
+    font-size: ${settings.textSize}px !important;
+    line-height: ${settings.lineHeight} !important;
+  }
+
+  body * {
+    font-family: ${font} !important;
   }
 
   p,
   li,
   blockquote,
-  dd {
-    color: #e5e1d8 !important;
+  dd,
+  div,
+  span {
+    color: ${theme.text} !important;
+    line-height: ${settings.lineHeight} !important;
   }
 
   h1,
@@ -74,13 +155,16 @@ const readerThemeCss = `
   h4,
   h5,
   h6 {
-    color: #f0ece4 !important;
+    color: ${theme.heading} !important;
+    font-family: ${font} !important;
+    line-height: 1.2 !important;
   }
 
   a {
-    color: #9fd7c1 !important;
+    color: ${theme.link} !important;
   }
 `;
+}
 
 class ReaderErrorBoundary extends Component<
   { children: ReactNode },
@@ -137,6 +221,7 @@ export default function App() {
   const [isImporting, setIsImporting] = useState(false);
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [spreadMode, setSpreadMode] = useState<"auto" | "single" | "double">("auto");
+  const [readerSettings, setReaderSettings] = useState<ReaderSettings>(loadReaderSettings);
   const [mode, setMode] = useState<CompanionMode>("Quiz me");
   const [depth, setDepth] = useState<CompanionDepth>("Medium");
   const [prompt, setPrompt] = useState("");
@@ -177,6 +262,10 @@ export default function App() {
   useEffect(() => {
     void loadBooks();
   }, [loadBooks]);
+
+  useEffect(() => {
+    window.localStorage.setItem("ruddy.readerSettings", JSON.stringify(readerSettings));
+  }, [readerSettings]);
 
   useEffect(() => {
     function handleError(event: ErrorEvent) {
@@ -330,6 +419,7 @@ export default function App() {
                 <ReaderView
                   book={selectedBook}
                   isFocusMode={isFocusMode}
+                  readerSettings={readerSettings}
                   spreadMode={spreadMode}
                   statusMessage={statusMessage}
                   onFocusToggle={toggleFocusMode}
@@ -378,7 +468,9 @@ export default function App() {
               isFocusMode={isFocusMode}
               onFocusToggle={toggleFocusMode}
               onImport={importBook}
+              onReaderSettingsChange={setReaderSettings}
               onSpreadModeChange={setSpreadMode}
+              readerSettings={readerSettings}
               spreadMode={spreadMode}
               statusMessage={statusMessage}
             />
@@ -392,6 +484,7 @@ export default function App() {
 function ReaderView({
   book,
   isFocusMode,
+  readerSettings,
   spreadMode,
   statusMessage,
   onFocusToggle,
@@ -400,6 +493,7 @@ function ReaderView({
 }: {
   book: Book | null;
   isFocusMode: boolean;
+  readerSettings: ReaderSettings;
   spreadMode: "auto" | "single" | "double";
   statusMessage: string;
   onFocusToggle: () => void;
@@ -424,6 +518,7 @@ function ReaderView({
     <FoliateReader
       book={book}
       isFocusMode={isFocusMode}
+      readerSettings={readerSettings}
       spreadMode={spreadMode}
       onFocusToggle={onFocusToggle}
       onLocationChange={onLocationChange}
@@ -434,12 +529,14 @@ function ReaderView({
 function FoliateReader({
   book,
   isFocusMode,
+  readerSettings,
   spreadMode,
   onFocusToggle,
   onLocationChange
 }: {
   book: Book;
   isFocusMode: boolean;
+  readerSettings: ReaderSettings;
   spreadMode: "auto" | "single" | "double";
   onFocusToggle: () => void;
   onLocationChange: (bookId: string, location: string, progressPercent: number) => void;
@@ -454,6 +551,7 @@ function FoliateReader({
   const [dragOffset, setDragOffset] = useState(0);
   const [progress, setProgress] = useState(book.progressPercent);
   const effectiveColumnCount = spreadMode === "double" || (spreadMode === "auto" && isFocusMode) ? "2" : "1";
+  const readerCss = useMemo(() => buildReaderThemeCss(readerSettings), [readerSettings]);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
@@ -485,9 +583,9 @@ function FoliateReader({
         view.renderer?.setAttribute("animated", "");
         view.renderer?.setAttribute("gap", "12%");
         view.renderer?.setAttribute("max-column-count", effectiveColumnCount);
-        view.renderer?.setAttribute("max-inline-size", "760px");
+        view.renderer?.setAttribute("max-inline-size", `${readerSettings.pageWidth}px`);
         view.renderer?.setAttribute("margin", "42px");
-        view.renderer?.setStyles?.(readerThemeCss);
+        view.renderer?.setStyles?.(readerCss);
         await view.init({
           lastLocation: book.currentLocation?.startsWith("epubcfi(") ? book.currentLocation : null,
           showTextStart: true
@@ -544,13 +642,15 @@ function FoliateReader({
         viewRef.current = null;
       }
     };
-  }, [book.id, book.title, effectiveColumnCount, onLocationChange]);
+  }, [book.id, book.title, onLocationChange]);
 
   useEffect(() => {
     const renderer = viewRef.current?.renderer;
     if (!renderer) return;
     renderer.setAttribute("max-column-count", effectiveColumnCount);
-  }, [effectiveColumnCount]);
+    renderer.setAttribute("max-inline-size", `${readerSettings.pageWidth}px`);
+    renderer.setStyles?.(readerCss);
+  }, [effectiveColumnCount, readerCss, readerSettings.pageWidth]);
 
   async function movePrevious() {
     if (!isReaderReady || !viewRef.current) return;
@@ -701,7 +801,9 @@ function ReaderControlPanel({
   isFocusMode,
   onFocusToggle,
   onImport,
+  onReaderSettingsChange,
   onSpreadModeChange,
+  readerSettings,
   spreadMode,
   statusMessage
 }: {
@@ -709,10 +811,16 @@ function ReaderControlPanel({
   isFocusMode: boolean;
   onFocusToggle: () => void;
   onImport: () => void;
+  onReaderSettingsChange: (settings: ReaderSettings) => void;
   onSpreadModeChange: (mode: "auto" | "single" | "double") => void;
+  readerSettings: ReaderSettings;
   spreadMode: "auto" | "single" | "double";
   statusMessage: string;
 }) {
+  function updateReaderSettings(patch: Partial<ReaderSettings>) {
+    onReaderSettingsChange({ ...readerSettings, ...patch });
+  }
+
   return (
     <div className="reader-controls-panel">
       <span className="eyebrow">Reader</span>
@@ -739,6 +847,77 @@ function ReaderControlPanel({
           <option value="double">Double page</option>
         </select>
       </label>
+
+      <section className="reader-customization" aria-label="Reader customization">
+        <span className="eyebrow">Customize</span>
+
+        <label className="control-field">
+          Theme
+          <select
+            value={readerSettings.theme}
+            onChange={(event) => updateReaderSettings({ theme: event.target.value as ReaderTheme })}
+          >
+            <option value="dark">Dark</option>
+            <option value="monochrome">Monochrome</option>
+            <option value="sepia">Sepia</option>
+            <option value="matrix">Matrix</option>
+          </select>
+        </label>
+
+        <label className="control-field">
+          Font
+          <select
+            value={readerSettings.font}
+            onChange={(event) => updateReaderSettings({ font: event.target.value as ReaderFont })}
+          >
+            <option value="serif">Serif</option>
+            <option value="sans">Sans</option>
+            <option value="friendly">Friendly</option>
+          </select>
+        </label>
+
+        <label className="control-field">
+          Text size
+          <span className="range-value">{readerSettings.textSize}px</span>
+          <input
+            max="28"
+            min="14"
+            onChange={(event) => updateReaderSettings({ textSize: Number(event.target.value) })}
+            type="range"
+            value={readerSettings.textSize}
+          />
+        </label>
+
+        <label className="control-field">
+          Line height
+          <span className="range-value">{readerSettings.lineHeight.toFixed(2)}</span>
+          <input
+            max="2"
+            min="1.2"
+            onChange={(event) => updateReaderSettings({ lineHeight: Number(event.target.value) })}
+            step="0.05"
+            type="range"
+            value={readerSettings.lineHeight}
+          />
+        </label>
+
+        <label className="control-field">
+          Page width
+          <span className="range-value">{readerSettings.pageWidth}px</span>
+          <input
+            max="980"
+            min="520"
+            onChange={(event) => updateReaderSettings({ pageWidth: Number(event.target.value) })}
+            step="20"
+            type="range"
+            value={readerSettings.pageWidth}
+          />
+        </label>
+
+        <button onClick={() => onReaderSettingsChange(defaultReaderSettings)} type="button">
+          Reset reader settings
+        </button>
+      </section>
 
       <dl>
         <div>
