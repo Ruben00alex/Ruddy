@@ -191,6 +191,25 @@ Remaining later work:
 - Improve metadata extraction from EPUB package data instead of using filenames only.
 - Add PDF support separately if still desired.
 
+### Phase 2.5: Library Shelf Polish
+
+Status: Complete.
+
+Goals:
+
+- Present imported EPUBs as a responsive cover-art grid rather than a plain list.
+- Load embedded EPUB cover art for each imported book.
+- Keep a polished fallback cover for EPUBs without usable embedded cover metadata.
+- Allow users to remove books from the local Ruddy library without deleting the original EPUB file.
+- Keep the Library tab focused on book management instead of showing placeholder history content.
+
+Completed notes:
+
+- Added a cover shelf UI with selected-book state, progress bars, and per-book remove controls.
+- Added backend cover extraction via EPUB OPF/manifest metadata and returned covers as data URLs.
+- Added a backend delete command that removes the book and related local artifacts, sessions, and Pomodoro blocks from SQLite.
+- Removed the placeholder History panel from the Library tab so the shelf uses the full workspace.
+
 ### Phase 3: Reading Session Tools
 
 Status: Next.
@@ -245,3 +264,4 @@ Goals:
 ## Progress Log
 
 - 2026-05-09: Created durable planning file from initial ideation. Captured the reader, LLM companion, Pomodoro, goal tracking, chat controls, local database, and OpenRouter/Tauri direction.
+- 2026-05-11: Completed Library shelf polish with cover-art grid, remove-from-library behavior, cover extraction, and removal of placeholder history content from the Library tab.

@@ -7,10 +7,19 @@ import type {
   CompanionDepth,
   CompanionMessage,
   CompanionMode,
+  EpubSection,
+  EpubSectionText,
+  ArtifactKind,
+  ArtifactViewerSettings,
+  GeneratedArtifact,
+  OpenRouterModel,
+  OpenRouterSettings,
+  ReadingSession,
   PomodoroState,
   ReaderFont,
   ReaderSettings,
   ReaderTheme,
+  RequestCostEstimate,
   ReadingGoal
 } from "./types";
 
@@ -20,12 +29,12 @@ const goals: ReadingGoal[] = [
   { id: "chapter", label: "Reader scope", target: "Finish current section", progress: "In progress" }
 ];
 
-const messages: CompanionMessage[] = [
+const initialMessages: CompanionMessage[] = [
   {
     id: "assistant-1",
     role: "assistant",
     content:
-      "The reading companion is not connected to book text yet. EPUB reading, import, and progress persistence are active."
+      "Pick a chapter context, choose what you want extracted, and I will help separate the actual advice from the book-length scaffolding around it."
   }
 ];
 
@@ -42,16 +51,84 @@ const modes: CompanionMode[] = [
   "Summarize",
   "Quiz me",
   "Extract key ideas",
+  "Condensed Chapter",
   "Socratic tutor"
 ];
 
 const depths: CompanionDepth[] = ["Short", "Medium", "Detailed"];
+const defaultTargetMinutes = 45;
 const defaultReaderSettings: ReaderSettings = {
   theme: "dark",
   font: "serif",
   textSize: 20,
   lineHeight: 1.65,
   pageWidth: 760
+};
+
+const defaultOpenRouterSettings: OpenRouterSettings = {
+  apiKey: "",
+  model: "openai/gpt-4.1-mini",
+  safeMode: true
+};
+
+const defaultArtifactViewerSettings: ArtifactViewerSettings = {
+  textSize: 18,
+  lineHeight: 1.7,
+  measure: 820
+};
+
+const fallbackOpenRouterModels: OpenRouterModel[] = [
+  {
+    id: "openai/gpt-4.1-mini",
+    name: "GPT-4.1 Mini",
+    contextLength: 1047576,
+    promptPrice: null,
+    completionPrice: null
+  },
+  {
+    id: "openai/gpt-4o-mini",
+    name: "GPT-4o Mini",
+    contextLength: 128000,
+    promptPrice: null,
+    completionPrice: null
+  },
+  {
+    id: "anthropic/claude-3.5-haiku",
+    name: "Claude 3.5 Haiku",
+    contextLength: 200000,
+    promptPrice: null,
+    completionPrice: null
+  },
+  {
+    id: "google/gemini-2.0-flash-001",
+    name: "Gemini 2.0 Flash",
+    contextLength: 1048576,
+    promptPrice: null,
+    completionPrice: null
+  }
+];
+
+const artifactKindByMode: Record<CompanionMode, ArtifactKind> = {
+  Ask: "Custom",
+  Explain: "Explanation",
+  Summarize: "Chapter Summary",
+  "Quiz me": "Quiz",
+  "Extract key ideas": "Key Ideas",
+  "Condensed Chapter": "Condensed Chapter",
+  "Socratic tutor": "Custom"
+};
+
+type OpenRouterModelPayload = {
+  id?: unknown;
+  name?: unknown;
+  context_length?: unknown;
+  architecture?: {
+    output_modalities?: unknown;
+  };
+  pricing?: {
+    prompt?: unknown;
+    completion?: unknown;
+  };
 };
 
 const readerThemePresets: Record<
@@ -108,6 +185,26 @@ function loadReaderSettings(): ReaderSettings {
     return { ...defaultReaderSettings, ...JSON.parse(raw) };
   } catch {
     return defaultReaderSettings;
+  }
+}
+
+function loadOpenRouterSettings(): OpenRouterSettings {
+  try {
+    const raw = window.localStorage.getItem("ruddy.openRouterSettings");
+    if (!raw) return defaultOpenRouterSettings;
+    return { ...defaultOpenRouterSettings, ...JSON.parse(raw) };
+  } catch {
+    return defaultOpenRouterSettings;
+  }
+}
+
+function loadArtifactViewerSettings(): ArtifactViewerSettings {
+  try {
+    const raw = window.localStorage.getItem("ruddy.artifactViewerSettings");
+    if (!raw) return defaultArtifactViewerSettings;
+    return { ...defaultArtifactViewerSettings, ...JSON.parse(raw) };
+  } catch {
+    return defaultArtifactViewerSettings;
   }
 }
 
@@ -199,6 +296,13 @@ function formatTime(seconds: number) {
   return `${minutes}:${remainder}`;
 }
 
+function formatDuration(seconds: number) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
+}
+
 function base64ToArrayBuffer(value: string) {
   const binary = window.atob(value);
   const bytes = new Uint8Array(binary.length);
@@ -213,19 +317,438 @@ function displayTitle(title: string, maxLength = 82) {
   return `${title.slice(0, maxLength - 1).trim()}...`;
 }
 
+function formatDateTime(value: string) {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short"
+    }).format(new Date(value));
+  } catch {
+    return value;
+  }
+}
+
+function clampCompanionContext(text: string, maxCharacters = 24000) {
+  if (text.length <= maxCharacters) return text;
+  return `${text.slice(0, maxCharacters)}\n\n[Context truncated for this request.]`;
+}
+
+function buildCompanionPrompt({
+  book,
+  section,
+  mode,
+  depth,
+  userPrompt
+}: {
+  book: Book | null;
+  section: EpubSectionText | null;
+  mode: CompanionMode;
+  depth: CompanionDepth;
+  userPrompt: string;
+}) {
+  const title = book?.title ?? "the current book";
+  const chapterTitle = section?.title ?? "the selected chapter";
+  const chapterText = section?.text ? clampCompanionContext(section.text) : "No chapter text loaded.";
+  const depthInstruction =
+    depth === "Short"
+      ? "Be concise. Prefer compact bullets and only the highest-signal points."
+      : depth === "Detailed"
+        ? "Be thorough, but still remove repetition and padding. Preserve nuance when it changes the advice."
+        : "Use medium detail. Cover the practical ideas without re-telling the chapter.";
+  const modeInstructions: Record<CompanionMode, string> = {
+    Ask:
+      "Answer the user's specific request using only the chapter context. If the request is broad, return a useful artifact rather than a chatty answer.",
+    Explain:
+      "Explain the chapter's practical logic. Clarify the argument, assumptions, examples that matter, and how the advice should be applied.",
+    Summarize:
+      "Create a chapter digest that separates the thesis, useful advice, supporting examples, and low-signal repetition.",
+    "Quiz me":
+      "Create a self-test artifact. Include recall questions, application questions, and an answer key. Focus on understanding and behavior change, not trivia.",
+    "Extract key ideas":
+      "Extract the chapter's useful ideas. Prioritize claims, advice, decision rules, exercises, and warnings. Exclude filler and repeated anecdotes.",
+    "Condensed Chapter":
+      "Rewrite the chapter as the chapter it should have been: one substantial, readable, tightly edited chapter that preserves useful ideas, keeps one strong narrative example, and removes bloat.",
+    "Socratic tutor":
+      "Create a Socratic study artifact with questions that force the reader to test the chapter's advice against their own life and assumptions."
+  };
+  const outputFormat =
+    mode === "Condensed Chapter"
+      ? `Return Markdown with this structure:
+# Condensed Chapter: ${chapterTitle}
+
+Write the rewritten chapter in polished prose. Use H2 subheadings only where they improve readability.
+
+## What Was Removed
+
+## Preserved Core Advice`
+      : mode === "Quiz me"
+      ? `Return Markdown with exactly these sections:
+## Purpose
+## Questions
+## Answer Key
+## How To Use This`
+      : mode === "Extract key ideas"
+        ? `Return Markdown with exactly these sections:
+## Core Thesis
+## Key Ideas
+## Actionable Advice
+## Repeated Or Low-Signal Material
+## Questions Worth Asking`
+        : mode === "Summarize"
+          ? `Return Markdown with exactly these sections:
+## Chapter In One Paragraph
+## What Actually Matters
+## Actionable Advice
+## What To Ignore Or Skim
+## Best Use Of This Chapter`
+          : mode === "Explain"
+            ? `Return Markdown with exactly these sections:
+## Plain-English Explanation
+## Why It Matters
+## How To Apply It
+## Caveats
+## Example Use Cases`
+            : `Return Markdown with clear headings, short paragraphs, and bullets where useful.`;
+
+  return `You are Ruddy, a reading companion for self-help and practical nonfiction.
+
+Product goal:
+Most self-help books contain useful advice buried inside repetition, anecdotes, motivational padding, and looping narrative. Your job is to turn a chapter into a durable study artifact the user can read later.
+
+Artifact rules:
+- Write as a finished artifact, not as a chat message.
+- Do not mention yourself.
+- Do not offer follow-up help.
+- Do not end with phrases like "If you want..." or "I can also...".
+- Do not apologize, hedge, or add meta commentary about the task.
+- Do not invent advice that is not grounded in the chapter.
+- Preserve important nuance, but aggressively remove padding and repetition.
+- Prefer concrete actions, decision rules, caveats, and questions the reader can use.
+- Use clean Markdown only. Do not wrap the response in a code block.
+
+Rewrite-specific rules when Mode is Condensed Chapter:
+- Your job is not to summarize. Your job is to rewrite.
+- Preserve the chapter's core thesis, argument, advice, emotional intent, and practical value.
+- Keep the author's general nonfiction register and intended audience, but do not copy distinctive phrasing.
+- Use one strong representative example if the original uses many examples.
+- Keep enough narrative texture for that one example to feel concrete: who is involved, what choice or tension they face, what happens, and why it clarifies the advice.
+- If the chapter has a recurring case study or client story, prefer using that as the representative example.
+- If the chapter has a historical/research example that better explains the concept, use that instead.
+- Integrate the example into the rewritten chapter rather than isolating it as a detached bullet or case note.
+- Remove repeated anecdotes, looping narrative, restated claims, throat-clearing, motivational padding, and filler.
+- Keep the strongest concrete details when they clarify the advice.
+- Preserve important nuance, caveats, and conditions where the advice does or does not apply.
+- Do not invent new claims, examples, research, stories, or advice not supported by the chapter.
+- Do not flatten the chapter into bullet points.
+- Write in polished prose with clear transitions.
+- Make the result feel like a complete chapter, not notes.
+- Do not say "here is the rewritten chapter."
+
+Book: ${title}
+Chapter/section: ${chapterTitle}
+Mode: ${mode}
+Depth: ${depth}
+
+Mode instruction:
+${modeInstructions[mode]}
+
+Depth instruction:
+${depthInstruction}
+
+Output format:
+${outputFormat}
+
+User request:
+${userPrompt || mode}
+
+Chapter text:
+${chapterText}`;
+}
+
+async function requestOpenRouterCompletion({
+  settings,
+  messages
+}: {
+  settings: OpenRouterSettings;
+  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+}) {
+  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${settings.apiKey}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": "tauri://ruddy-reading-companion",
+      "X-Title": "Ruddy Reading Companion"
+    },
+    body: JSON.stringify({
+      model: settings.model,
+      messages,
+      temperature: 0.35
+    })
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`OpenRouter request failed (${response.status}): ${errorText}`);
+  }
+
+  const payload = await response.json();
+  const content = payload?.choices?.[0]?.message?.content;
+  if (typeof content !== "string" || !content.trim()) {
+    throw new Error("OpenRouter returned an empty response.");
+  }
+  return content.trim();
+}
+
+async function fetchOpenRouterModels(apiKey: string): Promise<OpenRouterModel[]> {
+  const response = await fetch("https://openrouter.ai/api/v1/models", {
+    headers: apiKey.trim() ? { Authorization: `Bearer ${apiKey}` } : undefined
+  });
+  if (!response.ok) {
+    throw new Error(`Unable to load OpenRouter models (${response.status}).`);
+  }
+
+  const payload = await response.json();
+  const models: OpenRouterModelPayload[] = Array.isArray(payload?.data) ? payload.data : [];
+  return models
+    .filter((model): model is OpenRouterModelPayload & { id: string } => typeof model?.id === "string")
+    .filter((model) => {
+      const outputModalities = model?.architecture?.output_modalities;
+      return !Array.isArray(outputModalities) || outputModalities.includes("text");
+    })
+    .map<OpenRouterModel>((model) => ({
+      id: model.id,
+      name: typeof model.name === "string" ? model.name : model.id,
+      contextLength: typeof model.context_length === "number" ? model.context_length : null,
+      promptPrice: typeof model?.pricing?.prompt === "string" ? model.pricing.prompt : null,
+      completionPrice:
+        typeof model?.pricing?.completion === "string" ? model.pricing.completion : null
+    }))
+    .sort((left, right) => left.name.localeCompare(right.name));
+}
+
+function artifactTitle(kind: ArtifactKind, sectionTitle: string) {
+  return `${kind}: ${sectionTitle}`;
+}
+
+function artifactPreview(content: string, maxLength = 220) {
+  const compact = content.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLength) return compact;
+  return `${compact.slice(0, maxLength - 1).trim()}...`;
+}
+
+function renderInlineMarkdown(text: string) {
+  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g);
+  return parts.map((part, index) => {
+    if (part.startsWith("`") && part.endsWith("`")) {
+      return <code key={index}>{part.slice(1, -1)}</code>;
+    }
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return <strong key={index}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("*") && part.endsWith("*")) {
+      return <em key={index}>{part.slice(1, -1)}</em>;
+    }
+    return part;
+  });
+}
+
+function MarkdownRenderer({
+  content,
+  settings
+}: {
+  content: string;
+  settings: ArtifactViewerSettings;
+}) {
+  const lines = content.split(/\r?\n/);
+  const blocks: ReactNode[] = [];
+  let listItems: string[] = [];
+  let orderedListItems: string[] = [];
+
+  function flushLists() {
+    if (listItems.length > 0) {
+      blocks.push(
+        <ul key={`ul-${blocks.length}`}>
+          {listItems.map((item, index) => (
+            <li key={index}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ul>
+      );
+      listItems = [];
+    }
+    if (orderedListItems.length > 0) {
+      blocks.push(
+        <ol key={`ol-${blocks.length}`}>
+          {orderedListItems.map((item, index) => (
+            <li key={index}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ol>
+      );
+      orderedListItems = [];
+    }
+  }
+
+  lines.forEach((line, index) => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushLists();
+      return;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushLists();
+      const level = headingMatch[1].length;
+      const text = renderInlineMarkdown(headingMatch[2]);
+      if (level === 1) blocks.push(<h1 key={index}>{text}</h1>);
+      else if (level === 2) blocks.push(<h2 key={index}>{text}</h2>);
+      else if (level === 3) blocks.push(<h3 key={index}>{text}</h3>);
+      else blocks.push(<h4 key={index}>{text}</h4>);
+      return;
+    }
+
+    if (trimmed === "---" || trimmed === "***") {
+      flushLists();
+      blocks.push(<hr key={index} />);
+      return;
+    }
+
+    const quoteMatch = trimmed.match(/^>\s+(.+)$/);
+    if (quoteMatch) {
+      flushLists();
+      blocks.push(<blockquote key={index}>{renderInlineMarkdown(quoteMatch[1])}</blockquote>);
+      return;
+    }
+
+    const bulletMatch = trimmed.match(/^[-*]\s+(.+)$/);
+    if (bulletMatch) {
+      orderedListItems = [];
+      listItems.push(bulletMatch[1]);
+      return;
+    }
+
+    const orderedMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    if (orderedMatch) {
+      listItems = [];
+      orderedListItems.push(orderedMatch[1]);
+      return;
+    }
+
+    flushLists();
+    blocks.push(<p key={index}>{renderInlineMarkdown(trimmed)}</p>);
+  });
+
+  flushLists();
+  return (
+    <div className="markdown-scroll">
+      <div
+        className="markdown-content"
+        style={{
+          fontSize: `${settings.textSize}px`,
+          lineHeight: settings.lineHeight,
+          maxWidth: `${settings.measure}px`
+        }}
+      >
+        {blocks}
+      </div>
+    </div>
+  );
+}
+
+function outputTokenEstimate(depth: CompanionDepth) {
+  if (depth === "Short") return 500;
+  if (depth === "Detailed") return 1800;
+  return 1000;
+}
+
+function estimateTokens(text: string) {
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+function parseTokenPrice(value: string | null) {
+  if (!value) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function estimateRequestCost({
+  promptText,
+  depth,
+  model
+}: {
+  promptText: string;
+  depth: CompanionDepth;
+  model: OpenRouterModel | undefined;
+}): RequestCostEstimate {
+  const inputTokens = estimateTokens(promptText);
+  const outputTokens = outputTokenEstimate(depth);
+  const promptPrice = parseTokenPrice(model?.promptPrice ?? null);
+  const completionPrice = parseTokenPrice(model?.completionPrice ?? null);
+  const promptCost = promptPrice === null ? null : inputTokens * promptPrice;
+  const completionCost = completionPrice === null ? null : outputTokens * completionPrice;
+
+  return {
+    inputTokens,
+    outputTokens,
+    promptCost,
+    completionCost,
+    totalCost:
+      promptCost === null || completionCost === null ? null : promptCost + completionCost
+  };
+}
+
+function formatMoney(value: number | null) {
+  if (value === null) return "Unavailable";
+  if (value < 0.0001) return "<$0.0001";
+  return new Intl.NumberFormat(undefined, {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 4,
+    maximumFractionDigits: 6
+  }).format(value);
+}
+
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>("reader");
   const [books, setBooks] = useState<Book[]>([]);
+  const [bookCovers, setBookCovers] = useState<Record<string, string | null>>({});
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState("Import an EPUB to start reading.");
   const [isImporting, setIsImporting] = useState(false);
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [spreadMode, setSpreadMode] = useState<"auto" | "single" | "double">("auto");
   const [readerSettings, setReaderSettings] = useState<ReaderSettings>(loadReaderSettings);
+  const [openRouterSettings, setOpenRouterSettings] =
+    useState<OpenRouterSettings>(loadOpenRouterSettings);
+  const [openRouterModels, setOpenRouterModels] =
+    useState<OpenRouterModel[]>(fallbackOpenRouterModels);
+  const [modelStatus, setModelStatus] = useState("Fallback model list loaded.");
   const [mode, setMode] = useState<CompanionMode>("Quiz me");
   const [depth, setDepth] = useState<CompanionDepth>("Medium");
   const [prompt, setPrompt] = useState("");
+  const [companionMessages, setCompanionMessages] = useState<CompanionMessage[]>(initialMessages);
+  const [generatedArtifacts, setGeneratedArtifacts] = useState<GeneratedArtifact[]>([]);
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [artifactDrawerWidth, setArtifactDrawerWidth] = useState(620);
+  const [artifactViewerSettings, setArtifactViewerSettings] =
+    useState<ArtifactViewerSettings>(loadArtifactViewerSettings);
+  const [pendingCompanionRequest, setPendingCompanionRequest] = useState<{
+    mode: CompanionMode;
+    prompt: string;
+    fullPrompt: string;
+    estimate: RequestCostEstimate;
+  } | null>(null);
+  const [epubSections, setEpubSections] = useState<EpubSection[]>([]);
+  const [selectedSectionHref, setSelectedSectionHref] = useState("");
+  const [selectedSectionText, setSelectedSectionText] = useState<EpubSectionText | null>(null);
+  const [isLoadingSection, setIsLoadingSection] = useState(false);
+  const [isCompanionSending, setIsCompanionSending] = useState(false);
+  const [activeGenerationLabel, setActiveGenerationLabel] = useState("");
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [readingSessions, setReadingSessions] = useState<ReadingSession[]>([]);
+  const [activeSession, setActiveSession] = useState<ReadingSession | null>(null);
+  const [sessionElapsedSeconds, setSessionElapsedSeconds] = useState(0);
+  const [isSessionBusy, setIsSessionBusy] = useState(false);
   const [pomodoro, setPomodoro] = useState<PomodoroState>({
     focusMinutes: 25,
     breakMinutes: 5,
@@ -233,14 +756,25 @@ export default function App() {
     isRunning: false,
     completedBlocks: 0
   });
+  const recordedBlocksRef = useRef(0);
+  const loadingBookCoversRef = useRef<Set<string>>(new Set());
 
   const selectedBook = useMemo(
     () => books.find((candidate) => candidate.id === selectedBookId) ?? books[0] ?? null,
     [books, selectedBookId]
   );
+  const selectedArtifact = useMemo(
+    () =>
+      selectedArtifactId
+        ? generatedArtifacts.find((artifact) => artifact.id === selectedArtifactId) ?? null
+        : null,
+    [generatedArtifacts, selectedArtifactId]
+  );
 
   const contextLabel = selectedBook
-    ? `${selectedBook.title}, ${Math.round(selectedBook.progressPercent)}% complete`
+    ? `${selectedBook.title}, ${selectedSectionText?.title ?? "chapter context"}, ${Math.round(
+        selectedBook.progressPercent
+      )}% complete`
     : "No active book";
 
   const loadBooks = useCallback(async () => {
@@ -264,8 +798,219 @@ export default function App() {
   }, [loadBooks]);
 
   useEffect(() => {
+    const missingCoverBooks = books.filter(
+      (book) => !(book.id in bookCovers) && !loadingBookCoversRef.current.has(book.id)
+    );
+    if (missingCoverBooks.length === 0) return;
+
+    missingCoverBooks.forEach((book) => {
+      loadingBookCoversRef.current.add(book.id);
+      invoke<string | null>("read_book_cover", { bookId: book.id })
+        .then((coverUrl) => {
+          setBookCovers((current) => ({ ...current, [book.id]: coverUrl }));
+        })
+        .catch(() => {
+          setBookCovers((current) => ({ ...current, [book.id]: null }));
+        })
+        .finally(() => {
+          loadingBookCoversRef.current.delete(book.id);
+        });
+    });
+  }, [bookCovers, books]);
+
+  useEffect(() => {
     window.localStorage.setItem("ruddy.readerSettings", JSON.stringify(readerSettings));
   }, [readerSettings]);
+
+  useEffect(() => {
+    window.localStorage.setItem("ruddy.openRouterSettings", JSON.stringify(openRouterSettings));
+  }, [openRouterSettings]);
+
+  useEffect(() => {
+    window.localStorage.setItem(
+      "ruddy.artifactViewerSettings",
+      JSON.stringify(artifactViewerSettings)
+    );
+  }, [artifactViewerSettings]);
+
+  useEffect(() => {
+    if (activeView === "reader" || !isFocusMode) return;
+    setIsFocusMode(false);
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {
+        // Fullscreen support differs by WebView; leaving layout focus mode is enough.
+      });
+    }
+  }, [activeView, isFocusMode]);
+
+  useEffect(() => {
+    let isActive = true;
+
+    async function loadModels() {
+      setModelStatus("Loading OpenRouter models...");
+      try {
+        const models = await fetchOpenRouterModels(openRouterSettings.apiKey);
+        if (!isActive) return;
+        const nextModels = models.length > 0 ? models : fallbackOpenRouterModels;
+        setOpenRouterModels(nextModels);
+        setModelStatus(`${nextModels.length.toLocaleString()} models loaded.`);
+        if (!nextModels.some((model) => model.id === openRouterSettings.model)) {
+          setOpenRouterSettings((current) => ({ ...current, model: nextModels[0].id }));
+        }
+      } catch (error) {
+        if (isActive) {
+          setOpenRouterModels(fallbackOpenRouterModels);
+          setModelStatus(`${String(error)} Using fallback models.`);
+        }
+      }
+    }
+
+    void loadModels();
+    return () => {
+      isActive = false;
+    };
+  }, [openRouterSettings.apiKey]);
+
+  const loadArtifacts = useCallback(async (bookId: string | null) => {
+    if (!bookId) {
+      setGeneratedArtifacts([]);
+      setSelectedArtifactId(null);
+      return;
+    }
+
+    try {
+      const artifacts = await invoke<GeneratedArtifact[]>("list_generated_artifacts", { bookId });
+      setGeneratedArtifacts(artifacts);
+      setSelectedArtifactId((current) => {
+        if (current && artifacts.some((artifact) => artifact.id === current)) return current;
+        return artifacts[0]?.id ?? null;
+      });
+    } catch (error) {
+      setStatusMessage(`Unable to load generated artifacts: ${String(error)}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadArtifacts(selectedBook?.id ?? null);
+  }, [loadArtifacts, selectedBook?.id]);
+
+  const loadReadingSessions = useCallback(async (bookId: string | null) => {
+    if (!bookId) {
+      setReadingSessions([]);
+      setActiveSession(null);
+      setSessionElapsedSeconds(0);
+      setPomodoro((current) => ({
+        ...current,
+        isRunning: false,
+        completedBlocks: 0,
+        remainingSeconds: current.focusMinutes * 60
+      }));
+      recordedBlocksRef.current = 0;
+      return;
+    }
+
+    try {
+      const sessions = await invoke<ReadingSession[]>("list_reading_sessions", { bookId });
+      setReadingSessions(sessions);
+      setActiveSession((current) => {
+        if (current && current.bookId === bookId && current.status !== "completed") return current;
+        const resumable = sessions.find((session) => session.status !== "completed") ?? null;
+        if (resumable) {
+          setSessionElapsedSeconds(resumable.elapsedSeconds);
+          recordedBlocksRef.current = resumable.completedFocusBlocks;
+          setPomodoro((timer) => ({
+            ...timer,
+            focusMinutes: resumable.focusMinutes,
+            breakMinutes: resumable.breakMinutes,
+            isRunning: false,
+            completedBlocks: resumable.completedFocusBlocks,
+            remainingSeconds: resumable.focusMinutes * 60
+          }));
+        }
+        return resumable;
+      });
+    } catch (error) {
+      setStatusMessage(`Unable to load reading sessions: ${String(error)}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadReadingSessions(selectedBook?.id ?? null);
+  }, [loadReadingSessions, selectedBook?.id]);
+
+  useEffect(() => {
+    let isActive = true;
+
+    async function loadSections() {
+      if (!selectedBook) {
+        setEpubSections([]);
+        setSelectedSectionHref("");
+        setSelectedSectionText(null);
+        return;
+      }
+
+      setEpubSections([]);
+      setSelectedSectionHref("");
+      setSelectedSectionText(null);
+      try {
+        const sections = await invoke<EpubSection[]>("list_epub_sections", { bookId: selectedBook.id });
+        if (!isActive) return;
+        setEpubSections(sections);
+        setSelectedSectionHref((current) => {
+          if (current && sections.some((section) => section.href === current)) return current;
+          return sections[0]?.href ?? "";
+        });
+      } catch (error) {
+        if (isActive) {
+          setStatusMessage(`Unable to load EPUB chapters: ${String(error)}`);
+          setEpubSections([]);
+          setSelectedSectionHref("");
+          setSelectedSectionText(null);
+        }
+      }
+    }
+
+    void loadSections();
+    return () => {
+      isActive = false;
+    };
+  }, [selectedBook]);
+
+  useEffect(() => {
+    let isActive = true;
+
+    async function loadSectionText() {
+      if (!selectedBook || !selectedSectionHref) {
+        setSelectedSectionText(null);
+        return;
+      }
+
+      setIsLoadingSection(true);
+      try {
+        const sectionText = await invoke<EpubSectionText>("read_epub_section_text", {
+          bookId: selectedBook.id,
+          href: selectedSectionHref
+        });
+        if (isActive) {
+          setSelectedSectionText(sectionText);
+        }
+      } catch (error) {
+        if (isActive) {
+          setSelectedSectionText(null);
+          setStatusMessage(`Unable to extract chapter text: ${String(error)}`);
+        }
+      } finally {
+        if (isActive) {
+          setIsLoadingSection(false);
+        }
+      }
+    }
+
+    void loadSectionText();
+    return () => {
+      isActive = false;
+    };
+  }, [selectedBook, selectedSectionHref]);
 
   useEffect(() => {
     function handleError(event: ErrorEvent) {
@@ -288,6 +1033,62 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!pomodoro.isRunning || !activeSession) return;
+    const interval = window.setInterval(() => {
+      setSessionElapsedSeconds((current) => current + 1);
+      setPomodoro((current) => {
+        if (current.remainingSeconds <= 1) {
+          return {
+            ...current,
+            remainingSeconds: current.focusMinutes * 60,
+            completedBlocks: current.completedBlocks + 1
+          };
+        }
+        return { ...current, remainingSeconds: current.remainingSeconds - 1 };
+      });
+    }, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [activeSession, pomodoro.isRunning]);
+
+  useEffect(() => {
+    if (!activeSession || !selectedBook) return;
+    if (pomodoro.completedBlocks <= recordedBlocksRef.current) return;
+    recordedBlocksRef.current = pomodoro.completedBlocks;
+
+    void invoke("create_pomodoro_block", {
+      input: {
+        sessionId: activeSession.id,
+        bookId: selectedBook.id,
+        durationSeconds: pomodoro.focusMinutes * 60
+      }
+    })
+      .then(() =>
+        invoke<ReadingSession>("update_reading_session", {
+          input: {
+            sessionId: activeSession.id,
+            status: pomodoro.isRunning ? "active" : "paused",
+            elapsedSeconds: sessionElapsedSeconds,
+            completedFocusBlocks: pomodoro.completedBlocks
+          }
+        })
+      )
+      .then((session) => {
+        setActiveSession(session);
+        void loadReadingSessions(selectedBook.id);
+      })
+      .catch((error) => setStatusMessage(`Unable to record Pomodoro block: ${String(error)}`));
+  }, [
+    activeSession,
+    loadReadingSessions,
+    pomodoro.completedBlocks,
+    pomodoro.focusMinutes,
+    pomodoro.isRunning,
+    selectedBook,
+    sessionElapsedSeconds
+  ]);
+
   async function importBook() {
     setIsImporting(true);
     setStatusMessage("Opening EPUB picker...");
@@ -308,6 +1109,38 @@ export default function App() {
     }
   }
 
+  async function removeBook(bookId: string) {
+    const book = books.find((candidate) => candidate.id === bookId);
+    if (!book) return;
+    const shouldRemove = window.confirm(
+      `Remove "${book.title}" from your Ruddy library? This will not delete the EPUB file from disk.`
+    );
+    if (!shouldRemove) return;
+
+    try {
+      await invoke("delete_book", { bookId });
+      const nextBooks = books.filter((candidate) => candidate.id !== bookId);
+      setBooks(nextBooks);
+      setBookCovers((current) => {
+        const next = { ...current };
+        delete next[bookId];
+        return next;
+      });
+      if (selectedBookId === bookId) {
+        setSelectedBookId(nextBooks[0]?.id ?? null);
+        setSelectedSectionHref("");
+        setSelectedSectionText(null);
+        setGeneratedArtifacts([]);
+        setSelectedArtifactId(null);
+        setActiveSession(null);
+        setReadingSessions([]);
+      }
+      setStatusMessage(`Removed ${book.title} from the library.`);
+    } catch (error) {
+      setStatusMessage(`Unable to remove book: ${String(error)}`);
+    }
+  }
+
   const updateSelectedBookLocation = useCallback((bookId: string, location: string, progressPercent: number) => {
     setBooks((currentBooks) =>
       currentBooks.map((book) =>
@@ -316,24 +1149,256 @@ export default function App() {
     );
   }, []);
 
-  function toggleTimer() {
-    setPomodoro((current) => ({ ...current, isRunning: !current.isRunning }));
+  async function startSession() {
+    if (!selectedBook) {
+      setStatusMessage("Import or select a book before starting a reading session.");
+      return;
+    }
+
+    setIsSessionBusy(true);
+    try {
+      const session = await invoke<ReadingSession>("start_reading_session", {
+        input: {
+          bookId: selectedBook.id,
+          targetMinutes: defaultTargetMinutes,
+          focusMinutes: pomodoro.focusMinutes,
+          breakMinutes: pomodoro.breakMinutes,
+          startLocation: selectedBook.currentLocation,
+          startProgressPercent: selectedBook.progressPercent
+        }
+      });
+      setActiveSession(session);
+      setSessionElapsedSeconds(0);
+      recordedBlocksRef.current = 0;
+      setPomodoro((current) => ({
+        ...current,
+        isRunning: true,
+        completedBlocks: 0,
+        remainingSeconds: current.focusMinutes * 60
+      }));
+      setStatusMessage(`Started reading session for ${selectedBook.title}.`);
+      await loadReadingSessions(selectedBook.id);
+    } catch (error) {
+      setStatusMessage(`Unable to start reading session: ${String(error)}`);
+    } finally {
+      setIsSessionBusy(false);
+    }
   }
 
-  function resetTimer() {
+  async function toggleTimer() {
+    if (!activeSession) {
+      await startSession();
+      return;
+    }
+
+    const nextRunning = !pomodoro.isRunning;
+    setPomodoro((current) => ({ ...current, isRunning: nextRunning }));
+    try {
+      const session = await invoke<ReadingSession>("update_reading_session", {
+        input: {
+          sessionId: activeSession.id,
+          status: nextRunning ? "active" : "paused",
+          elapsedSeconds: sessionElapsedSeconds,
+          completedFocusBlocks: pomodoro.completedBlocks
+        }
+      });
+      setActiveSession(session);
+      if (selectedBook) void loadReadingSessions(selectedBook.id);
+    } catch (error) {
+      setStatusMessage(`Unable to update reading session: ${String(error)}`);
+    }
+  }
+
+  async function resetTimer() {
     setPomodoro((current) => ({
       ...current,
       remainingSeconds: current.focusMinutes * 60,
       isRunning: false
     }));
+    if (!activeSession) return;
+    try {
+      const session = await invoke<ReadingSession>("update_reading_session", {
+        input: {
+          sessionId: activeSession.id,
+          status: "paused",
+          elapsedSeconds: sessionElapsedSeconds,
+          completedFocusBlocks: pomodoro.completedBlocks
+        }
+      });
+      setActiveSession(session);
+      if (selectedBook) void loadReadingSessions(selectedBook.id);
+    } catch (error) {
+      setStatusMessage(`Unable to reset timer state: ${String(error)}`);
+    }
   }
 
-  function sendMessage() {
-    if (!prompt.trim()) return;
+  async function finishSession() {
+    if (!activeSession || !selectedBook) return;
+    const confirmed = window.confirm("Finish this reading session and save current progress?");
+    if (!confirmed) return;
+
+    setIsSessionBusy(true);
+    setPomodoro((current) => ({ ...current, isRunning: false }));
+    try {
+      const session = await invoke<ReadingSession>("finish_reading_session", {
+        input: {
+          sessionId: activeSession.id,
+          elapsedSeconds: sessionElapsedSeconds,
+          completedFocusBlocks: pomodoro.completedBlocks,
+          endLocation: selectedBook.currentLocation,
+          endProgressPercent: selectedBook.progressPercent
+        }
+      });
+      setActiveSession(null);
+      setSessionElapsedSeconds(0);
+      recordedBlocksRef.current = 0;
+      setPomodoro((current) => ({
+        ...current,
+        isRunning: false,
+        completedBlocks: 0,
+        remainingSeconds: current.focusMinutes * 60
+      }));
+      setStatusMessage(
+        `Finished ${formatDuration(session.elapsedSeconds)} session for ${session.bookTitle}.`
+      );
+      await loadReadingSessions(selectedBook.id);
+    } catch (error) {
+      setStatusMessage(`Unable to finish reading session: ${String(error)}`);
+    } finally {
+      setIsSessionBusy(false);
+    }
+  }
+
+  async function saveGeneratedArtifact({
+    kind,
+    content,
+    model
+  }: {
+    kind: ArtifactKind;
+    content: string;
+    model: string;
+  }) {
+    if (!selectedBook || !selectedSectionText) return;
+    const artifact = await invoke<GeneratedArtifact>("create_generated_artifact", {
+      input: {
+        bookId: selectedBook.id,
+        sectionHref: selectedSectionText.href,
+        sectionTitle: selectedSectionText.title,
+        kind,
+        title: artifactTitle(kind, selectedSectionText.title),
+        content,
+        model
+      }
+    });
+    setGeneratedArtifacts((current) => [artifact, ...current]);
+    setSelectedArtifactId(artifact.id);
+  }
+
+  async function executeCompanionRequest(nextMode: CompanionMode, nextPrompt: string, fullPrompt: string) {
+    const requestText = nextPrompt.trim() || nextMode;
+    const userMessage: CompanionMessage = {
+      id: crypto.randomUUID(),
+      role: "user",
+      content: requestText
+    };
+    setCompanionMessages((current) => [...current, userMessage]);
     setPrompt("");
+    setIsCompanionSending(true);
+    setActiveGenerationLabel(nextMode);
+
+    try {
+      const assistantContent = await requestOpenRouterCompletion({
+        settings: openRouterSettings,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You create durable Markdown study artifacts from practical nonfiction. Return only the artifact content. Do not include conversational offers, follow-up suggestions, disclaimers, or meta commentary."
+          },
+          {
+            role: "user",
+            content: fullPrompt
+          }
+        ]
+      });
+      setCompanionMessages((current) => [
+        ...current,
+        { id: crypto.randomUUID(), role: "assistant", content: assistantContent }
+      ]);
+      await saveGeneratedArtifact({
+        kind: artifactKindByMode[nextMode],
+        content: assistantContent,
+        model: openRouterSettings.model
+      });
+    } catch (error) {
+      setCompanionMessages((current) => [
+        ...current,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: `Unable to reach the companion model: ${String(error)}`
+        }
+      ]);
+    } finally {
+      setIsCompanionSending(false);
+      setActiveGenerationLabel("");
+    }
+  }
+
+  async function sendMessage(nextMode = mode, nextPrompt = prompt) {
+    const requestText = nextPrompt.trim() || nextMode;
+    if (!selectedBook || !selectedSectionText) {
+      setCompanionMessages((current) => [
+        ...current,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: "Load a book and chapter context before asking the companion."
+        }
+      ]);
+      return;
+    }
+    if (!openRouterSettings.apiKey.trim()) {
+      setCompanionMessages((current) => [
+        ...current,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: "Add an OpenRouter API key in the companion panel before sending."
+        }
+      ]);
+      return;
+    }
+
+    const fullPrompt = buildCompanionPrompt({
+      book: selectedBook,
+      section: selectedSectionText,
+      mode: nextMode,
+      depth,
+      userPrompt: requestText
+    });
+    const selectedModel = openRouterModels.find((candidate) => candidate.id === openRouterSettings.model);
+    const estimate = estimateRequestCost({
+      promptText: fullPrompt,
+      depth,
+      model: selectedModel
+    });
+
+    if (openRouterSettings.safeMode) {
+      setPendingCompanionRequest({
+        mode: nextMode,
+        prompt: requestText,
+        fullPrompt,
+        estimate
+      });
+      return;
+    }
+
+    await executeCompanionRequest(nextMode, requestText, fullPrompt);
   }
 
   async function toggleFocusMode() {
+    if (activeView !== "reader") return;
     const nextFocusMode = !isFocusMode;
     setIsFocusMode(nextFocusMode);
 
@@ -409,9 +1474,15 @@ export default function App() {
           </button>
         </header>
 
-        <div className="content-grid">
+        <div className={activeView === "reader" ? "content-grid" : "content-grid full-width"}>
           <section
-            className={activeView === "reader" ? "primary-surface reader-surface" : "primary-surface"}
+            className={
+              activeView === "reader"
+                ? "primary-surface reader-surface"
+                : activeView === "companion"
+                  ? "primary-surface companion-surface"
+                  : "primary-surface"
+            }
             aria-label={`${activeView} workspace`}
           >
             {activeView === "reader" && (
@@ -430,8 +1501,14 @@ export default function App() {
             )}
             {activeView === "session" && (
               <SessionView
+                activeSession={activeSession}
+                book={selectedBook}
+                elapsedSeconds={sessionElapsedSeconds}
                 goals={goals}
+                isBusy={isSessionBusy}
                 pomodoro={pomodoro}
+                sessions={readingSessions}
+                onFinishSession={finishSession}
                 onToggleTimer={toggleTimer}
                 onResetTimer={resetTimer}
               />
@@ -439,21 +1516,57 @@ export default function App() {
             {activeView === "companion" && (
               <CompanionView
                 contextLabel={contextLabel}
+                epubSections={epubSections}
+                generatedArtifacts={generatedArtifacts}
+                activeGenerationLabel={activeGenerationLabel}
+                isCompanionSending={isCompanionSending}
+                isLoadingSection={isLoadingSection}
                 mode={mode}
+                modelStatus={modelStatus}
                 depth={depth}
+                openRouterModels={openRouterModels}
+                openRouterSettings={openRouterSettings}
+                artifactDrawerWidth={artifactDrawerWidth}
+                artifactViewerSettings={artifactViewerSettings}
+                pendingRequest={pendingCompanionRequest}
                 prompt={prompt}
-                messages={messages}
+                selectedArtifact={selectedArtifact}
+                selectedSectionHref={selectedSectionHref}
+                selectedSectionText={selectedSectionText}
+                messages={companionMessages}
                 onModeChange={setMode}
                 onDepthChange={setDepth}
+                onOpenRouterSettingsChange={setOpenRouterSettings}
                 onPromptChange={setPrompt}
+                onArtifactDrawerWidthChange={setArtifactDrawerWidth}
+                onArtifactViewerSettingsChange={setArtifactViewerSettings}
+                onCancelPendingRequest={() => setPendingCompanionRequest(null)}
+                onConfirmPendingRequest={() => {
+                  const pendingRequest = pendingCompanionRequest;
+                  if (!pendingRequest) return;
+                  setPendingCompanionRequest(null);
+                  void executeCompanionRequest(
+                    pendingRequest.mode,
+                    pendingRequest.prompt,
+                    pendingRequest.fullPrompt
+                  );
+                }}
+                onQuickAction={(nextMode) => {
+                  setMode(nextMode);
+                  void sendMessage(nextMode, nextMode);
+                }}
                 onSend={sendMessage}
+                onSelectArtifact={setSelectedArtifactId}
+                onSectionChange={setSelectedSectionHref}
               />
             )}
             {activeView === "library" && (
               <LibraryView
                 books={books}
+                bookCovers={bookCovers}
                 selectedBookId={selectedBook?.id ?? null}
                 onImport={importBook}
+                onRemove={removeBook}
                 onSelect={(bookId) => {
                   setSelectedBookId(bookId);
                   setActiveView("reader");
@@ -462,19 +1575,21 @@ export default function App() {
             )}
           </section>
 
-          <aside className="context-panel" aria-label="Reading context">
-            <ReaderControlPanel
-              book={selectedBook}
-              isFocusMode={isFocusMode}
-              onFocusToggle={toggleFocusMode}
-              onImport={importBook}
-              onReaderSettingsChange={setReaderSettings}
-              onSpreadModeChange={setSpreadMode}
-              readerSettings={readerSettings}
-              spreadMode={spreadMode}
-              statusMessage={statusMessage}
-            />
-          </aside>
+          {activeView === "reader" && (
+            <aside className="context-panel" aria-label="Reading context">
+              <ReaderControlPanel
+                book={selectedBook}
+                isFocusMode={isFocusMode}
+                onFocusToggle={toggleFocusMode}
+                onImport={importBook}
+                onReaderSettingsChange={setReaderSettings}
+                onSpreadModeChange={setSpreadMode}
+                readerSettings={readerSettings}
+                spreadMode={spreadMode}
+                statusMessage={statusMessage}
+              />
+            </aside>
+          )}
         </div>
       </section>
     </main>
@@ -938,30 +2053,74 @@ function ReaderControlPanel({
 }
 
 function SessionView({
+  activeSession,
+  book,
+  elapsedSeconds,
   goals,
+  isBusy,
   pomodoro,
+  sessions,
+  onFinishSession,
   onToggleTimer,
   onResetTimer
 }: {
+  activeSession: ReadingSession | null;
+  book: Book | null;
+  elapsedSeconds: number;
   goals: ReadingGoal[];
+  isBusy: boolean;
   pomodoro: PomodoroState;
-  onToggleTimer: () => void;
-  onResetTimer: () => void;
+  sessions: ReadingSession[];
+  onFinishSession: () => Promise<void>;
+  onToggleTimer: () => Promise<void>;
+  onResetTimer: () => Promise<void>;
 }) {
+  const sessionStatus = activeSession
+    ? pomodoro.isRunning
+      ? "Reading"
+      : "Paused"
+    : "No active session";
+
   return (
     <div className="session-layout">
       <section className="timer-panel">
         <span className="eyebrow">Pomodoro</span>
+        <h2>{book ? displayTitle(book.title, 58) : "Select a book to begin"}</h2>
         <strong className="timer">{formatTime(pomodoro.remainingSeconds)}</strong>
+        <dl className="session-stats">
+          <div>
+            <dt>Status</dt>
+            <dd>{sessionStatus}</dd>
+          </div>
+          <div>
+            <dt>Elapsed</dt>
+            <dd>{formatDuration(elapsedSeconds)}</dd>
+          </div>
+          <div>
+            <dt>Progress</dt>
+            <dd>{Math.round(book?.progressPercent ?? 0)}%</dd>
+          </div>
+        </dl>
         <div className="button-row">
-          <button className="primary-action" onClick={onToggleTimer} type="button">
-            {pomodoro.isRunning ? "Pause" : "Start"}
+          <button
+            className="primary-action"
+            disabled={isBusy || !book}
+            onClick={() => void onToggleTimer()}
+            type="button"
+          >
+            {activeSession ? (pomodoro.isRunning ? "Pause" : "Resume") : "Start"}
           </button>
-          <button onClick={onResetTimer} type="button">
+          <button disabled={isBusy || !activeSession} onClick={() => void onResetTimer()} type="button">
             Reset
           </button>
+          <button disabled={isBusy || !activeSession} onClick={() => void onFinishSession()} type="button">
+            Finish
+          </button>
         </div>
-        <p>{pomodoro.completedBlocks} completed focus block</p>
+        <p>
+          {pomodoro.completedBlocks} completed focus{" "}
+          {pomodoro.completedBlocks === 1 ? "block" : "blocks"}
+        </p>
       </section>
 
       <section className="goal-list">
@@ -974,34 +2133,313 @@ function SessionView({
           </div>
         ))}
       </section>
+
+      <section className="session-history">
+        <span className="eyebrow">Recent sessions</span>
+        {sessions.length === 0 ? (
+          <p>No saved sessions yet.</p>
+        ) : (
+          sessions.map((session) => (
+            <article className="session-history-item" key={session.id}>
+              <div>
+                <strong>{formatDuration(session.elapsedSeconds)}</strong>
+                <span>{session.status}</span>
+              </div>
+              <small>
+                {formatDateTime(session.startedAt)}
+                {session.endProgressPercent !== null
+                  ? ` - ${Math.round(session.endProgressPercent)}% complete`
+                  : ""}
+              </small>
+              <small>
+                {session.completedFocusBlocks} focus{" "}
+                {session.completedFocusBlocks === 1 ? "block" : "blocks"}
+              </small>
+            </article>
+          ))
+        )}
+      </section>
     </div>
   );
 }
 
 function CompanionView({
   contextLabel,
+  epubSections,
+  generatedArtifacts,
+  activeGenerationLabel,
+  isCompanionSending,
+  isLoadingSection,
   mode,
+  modelStatus,
   depth,
+  openRouterModels,
+  openRouterSettings,
+  artifactDrawerWidth,
+  artifactViewerSettings,
+  pendingRequest,
   prompt,
+  selectedArtifact,
+  selectedSectionHref,
+  selectedSectionText,
   messages,
   onModeChange,
   onDepthChange,
+  onOpenRouterSettingsChange,
   onPromptChange,
-  onSend
+  onArtifactDrawerWidthChange,
+  onArtifactViewerSettingsChange,
+  onCancelPendingRequest,
+  onConfirmPendingRequest,
+  onQuickAction,
+  onSend,
+  onSelectArtifact,
+  onSectionChange
 }: {
   contextLabel: string;
+  epubSections: EpubSection[];
+  generatedArtifacts: GeneratedArtifact[];
+  activeGenerationLabel: string;
+  isCompanionSending: boolean;
+  isLoadingSection: boolean;
   mode: CompanionMode;
+  modelStatus: string;
   depth: CompanionDepth;
+  openRouterModels: OpenRouterModel[];
+  openRouterSettings: OpenRouterSettings;
+  artifactDrawerWidth: number;
+  artifactViewerSettings: ArtifactViewerSettings;
+  pendingRequest: {
+    mode: CompanionMode;
+    prompt: string;
+    fullPrompt: string;
+    estimate: RequestCostEstimate;
+  } | null;
   prompt: string;
+  selectedArtifact: GeneratedArtifact | null;
+  selectedSectionHref: string;
+  selectedSectionText: EpubSectionText | null;
   messages: CompanionMessage[];
   onModeChange: (mode: CompanionMode) => void;
   onDepthChange: (depth: CompanionDepth) => void;
+  onOpenRouterSettingsChange: (settings: OpenRouterSettings) => void;
   onPromptChange: (prompt: string) => void;
+  onArtifactDrawerWidthChange: (width: number) => void;
+  onArtifactViewerSettingsChange: (settings: ArtifactViewerSettings) => void;
+  onCancelPendingRequest: () => void;
+  onConfirmPendingRequest: () => void;
+  onQuickAction: (mode: CompanionMode) => void;
   onSend: () => void;
+  onSelectArtifact: (artifactId: string) => void;
+  onSectionChange: (href: string) => void;
 }) {
+  const chapterStatus = isLoadingSection
+    ? "Loading chapter text..."
+    : selectedSectionText
+      ? `${selectedSectionText.wordCount.toLocaleString()} words loaded`
+      : "No chapter text loaded";
+  const selectedArtifactIndex = selectedArtifact
+    ? generatedArtifacts.findIndex((artifact) => artifact.id === selectedArtifact.id) + 1
+    : 0;
+
+  function startArtifactDrawerResize(event: React.PointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = artifactDrawerWidth;
+    const maxWidth = Math.max(420, window.innerWidth - 120);
+
+    function handleMove(moveEvent: PointerEvent) {
+      const nextWidth = startWidth + startX - moveEvent.clientX;
+      onArtifactDrawerWidthChange(Math.max(420, Math.min(maxWidth, nextWidth)));
+    }
+
+    function handleUp() {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+    }
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp, { once: true });
+  }
+
+  function selectRelativeArtifact(direction: -1 | 1) {
+    if (generatedArtifacts.length === 0) return;
+    const currentIndex = selectedArtifact
+      ? generatedArtifacts.findIndex((artifact) => artifact.id === selectedArtifact.id)
+      : -1;
+    const nextIndex =
+      currentIndex < 0
+        ? 0
+        : (currentIndex + direction + generatedArtifacts.length) % generatedArtifacts.length;
+    onSelectArtifact(generatedArtifacts[nextIndex].id);
+  }
+
+  useEffect(() => {
+    if (!selectedArtifact) return;
+
+    function handleKeyDown(event: KeyboardEvent) {
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input, textarea, select, [contenteditable='true']")) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onSelectArtifact("");
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        selectRelativeArtifact(-1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        selectRelativeArtifact(1);
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [generatedArtifacts, selectedArtifact, onSelectArtifact]);
+
+  function updateArtifactViewerSettings(patch: Partial<ArtifactViewerSettings>) {
+    onArtifactViewerSettingsChange({ ...artifactViewerSettings, ...patch });
+  }
+
   return (
     <div className="companion-layout">
-      <section className="control-strip">
+      <section className="companion-command-bar" aria-label="Companion context and model settings">
+        <div className="command-context">
+          <span className="eyebrow">Companion</span>
+          <strong>{generatedArtifacts.length} saved artifacts</strong>
+          <small>{modelStatus}</small>
+        </div>
+
+        <label>
+          Model
+          <select
+            value={openRouterSettings.model}
+            onChange={(event) =>
+              onOpenRouterSettingsChange({ ...openRouterSettings, model: event.target.value })
+            }
+          >
+            {openRouterModels.map((model) => (
+              <option key={model.id} value={model.id}>
+                {model.name} ({model.id})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="api-key-field">
+          API key
+          <input
+            autoComplete="off"
+            placeholder="sk-or-..."
+            type="password"
+            value={openRouterSettings.apiKey}
+            onChange={(event) =>
+              onOpenRouterSettingsChange({ ...openRouterSettings, apiKey: event.target.value })
+            }
+          />
+        </label>
+
+        <label className="safe-mode-toggle">
+          <input
+            checked={openRouterSettings.safeMode}
+            type="checkbox"
+            onChange={(event) =>
+              onOpenRouterSettingsChange({
+                ...openRouterSettings,
+                safeMode: event.target.checked
+              })
+            }
+          />
+          Cost check
+        </label>
+      </section>
+
+      <section className="artifact-studio" aria-label="Saved artifacts studio">
+        <header className="artifact-studio-header">
+          <div>
+            <span className="eyebrow">Artifacts</span>
+            <h2>Study outputs</h2>
+          </div>
+          <div className="studio-meta">
+            <span>{contextLabel}</span>
+            <strong>{modelStatus}</strong>
+          </div>
+        </header>
+
+        {isCompanionSending && (
+          <div className="generation-status" role="status">
+            <span className="generation-spinner" />
+            <div>
+              <strong>Generating {activeGenerationLabel || "artifact"}</strong>
+              <small>Reading the chapter, removing filler, and preparing a saved artifact.</small>
+            </div>
+          </div>
+        )}
+
+        {generatedArtifacts.length === 0 ? (
+          <div className="artifact-empty">
+            Generate a summary, key ideas, explanation, or quiz to save the first artifact.
+          </div>
+        ) : (
+          <div className="artifact-grid">
+            {generatedArtifacts.map((artifact) => (
+              <button
+                className={
+                  selectedArtifact?.id === artifact.id ? "artifact-card selected" : "artifact-card"
+                }
+                key={artifact.id}
+                onClick={() => onSelectArtifact(artifact.id)}
+                type="button"
+              >
+                <span>{artifact.kind}</span>
+                <strong>{artifact.title}</strong>
+                <small>{artifact.sectionTitle}</small>
+                <p>{artifactPreview(artifact.content)}</p>
+                <time>{formatDateTime(artifact.createdAt)}</time>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="generation-dock" aria-label="Generate a new artifact">
+        <label>
+          Chapter
+          <select
+            value={selectedSectionHref}
+            onChange={(event) => onSectionChange(event.target.value)}
+            disabled={epubSections.length === 0}
+          >
+            {epubSections.length === 0 ? (
+              <option value="">No chapters loaded</option>
+            ) : (
+              epubSections.map((section) => (
+                <option key={section.href} value={section.href}>
+                  {section.index + 1}. {section.title}
+                </option>
+              ))
+            )}
+          </select>
+          <span className="dock-context-status">{chapterStatus}</span>
+        </label>
+
+        <div className="dock-presets">
+          <button disabled={isCompanionSending || !selectedSectionText} onClick={() => onQuickAction("Summarize")} type="button">
+            Summary
+          </button>
+          <button disabled={isCompanionSending || !selectedSectionText} onClick={() => onQuickAction("Extract key ideas")} type="button">
+            Key Ideas
+          </button>
+          <button disabled={isCompanionSending || !selectedSectionText} onClick={() => onQuickAction("Explain")} type="button">
+            Explain
+          </button>
+          <button disabled={isCompanionSending || !selectedSectionText} onClick={() => onQuickAction("Quiz me")} type="button">
+            Quiz
+          </button>
+          <button disabled={isCompanionSending || !selectedSectionText} onClick={() => onQuickAction("Condensed Chapter")} type="button">
+            Condense
+          </button>
+        </div>
+
         <label>
           Mode
           <select value={mode} onChange={(event) => onModeChange(event.target.value as CompanionMode)}>
@@ -1010,6 +2448,7 @@ function CompanionView({
             ))}
           </select>
         </label>
+
         <label>
           Depth
           <select
@@ -1021,57 +2460,229 @@ function CompanionView({
             ))}
           </select>
         </label>
-      </section>
 
-      <div className="context-banner">Context: {contextLabel}</div>
-
-      <section className="message-list">
-        {messages.map((message) => (
-          <div className={`message ${message.role}`} key={message.id}>
-            {message.content}
+        <form
+          className={isCompanionSending ? "dock-composer is-generating" : "dock-composer"}
+          onSubmit={(event) => {
+            event.preventDefault();
+            onSend();
+          }}
+        >
+          <textarea
+            aria-label="Ask the reading companion"
+            placeholder="Ask for only the practical advice, a critique, or an action plan..."
+            value={prompt}
+            onChange={(event) => onPromptChange(event.target.value)}
+          />
+          <button className="primary-action" disabled={isCompanionSending} type="submit">
+            {isCompanionSending ? "Thinking..." : "Generate"}
+          </button>
+        </form>
+        {isCompanionSending && (
+          <div className="dock-loading" aria-live="polite">
+            <span className="generation-spinner" />
+            <span>{activeGenerationLabel || "Generating"} in progress</span>
           </div>
-        ))}
+        )}
       </section>
 
-      <form
-        className="composer"
-        onSubmit={(event) => {
-          event.preventDefault();
-          onSend();
-        }}
+      <aside
+        className={selectedArtifact ? "artifact-drawer open" : "artifact-drawer"}
+        style={{
+          width: `${artifactDrawerWidth}px`,
+          "--artifact-drawer-width": `${artifactDrawerWidth}px`
+        } as React.CSSProperties}
+        aria-label="Selected artifact"
       >
-        <textarea
-          aria-label="Ask the reading companion"
-          placeholder="Ask about this chapter..."
-          value={prompt}
-          onChange={(event) => onPromptChange(event.target.value)}
-        />
-        <button className="primary-action" type="submit">
-          Send
-        </button>
-      </form>
+        {selectedArtifact && (
+          <article className="artifact-reader">
+            <div
+              aria-label="Resize artifact reader"
+              className="artifact-resize-handle"
+              onPointerDown={startArtifactDrawerResize}
+              role="separator"
+            />
+            <header>
+              <div className="artifact-reader-actions">
+                <button
+                  disabled={generatedArtifacts.length < 2}
+                  onClick={() => selectRelativeArtifact(-1)}
+                  type="button"
+                >
+                  Previous
+                </button>
+                <button
+                  disabled={generatedArtifacts.length < 2}
+                  onClick={() => selectRelativeArtifact(1)}
+                  type="button"
+                >
+                  Next
+                </button>
+                <button onClick={() => onSelectArtifact("")} type="button">
+                  Close
+                </button>
+              </div>
+              <span className="eyebrow">
+                {selectedArtifact.kind} {selectedArtifactIndex > 0 ? `${selectedArtifactIndex}/${generatedArtifacts.length}` : ""}
+              </span>
+              <h2>{selectedArtifact.title}</h2>
+              <small>
+                {selectedArtifact.model} - {formatDateTime(selectedArtifact.createdAt)}
+              </small>
+              <div className="artifact-viewer-controls" aria-label="Artifact viewer settings">
+                <label>
+                  Text
+                  <input
+                    max="24"
+                    min="15"
+                    onChange={(event) =>
+                      updateArtifactViewerSettings({ textSize: Number(event.target.value) })
+                    }
+                    type="range"
+                    value={artifactViewerSettings.textSize}
+                  />
+                  <span>{artifactViewerSettings.textSize}px</span>
+                </label>
+                <label>
+                  Line
+                  <input
+                    max="2"
+                    min="1.35"
+                    onChange={(event) =>
+                      updateArtifactViewerSettings({ lineHeight: Number(event.target.value) })
+                    }
+                    step="0.05"
+                    type="range"
+                    value={artifactViewerSettings.lineHeight}
+                  />
+                  <span>{artifactViewerSettings.lineHeight.toFixed(2)}</span>
+                </label>
+                <label>
+                  Width
+                  <input
+                    max="980"
+                    min="620"
+                    onChange={(event) =>
+                      updateArtifactViewerSettings({ measure: Number(event.target.value) })
+                    }
+                    step="20"
+                    type="range"
+                    value={artifactViewerSettings.measure}
+                  />
+                  <span>{artifactViewerSettings.measure}px</span>
+                </label>
+                <button
+                  onClick={() => onArtifactViewerSettingsChange(defaultArtifactViewerSettings)}
+                  type="button"
+                >
+                  Reset
+                </button>
+              </div>
+            </header>
+            <MarkdownRenderer content={selectedArtifact.content} settings={artifactViewerSettings} />
+          </article>
+        )}
+      </aside>
+
+      <details className="request-history">
+        <summary>Request history</summary>
+        <section className="message-list" aria-label="Companion request history">
+          {messages.map((message) => (
+            <div className={`message ${message.role}`} key={message.id}>
+              {message.content}
+            </div>
+          ))}
+        </section>
+      </details>
+
+      {pendingRequest && (
+        <div className="cost-dialog-backdrop" role="presentation">
+          <section className="cost-dialog" role="dialog" aria-modal="true" aria-label="Confirm companion request">
+            <span className="eyebrow">Safe mode</span>
+            <h2>Run this companion request?</h2>
+            <p>
+              This estimate is approximate. Final billing depends on the provider tokenizer and actual
+              output length.
+            </p>
+            <dl className="cost-breakdown">
+              <div>
+                <dt>Model</dt>
+                <dd>{openRouterSettings.model}</dd>
+              </div>
+              <div>
+                <dt>Input tokens</dt>
+                <dd>{pendingRequest.estimate.inputTokens.toLocaleString()}</dd>
+              </div>
+              <div>
+                <dt>Estimated output</dt>
+                <dd>{pendingRequest.estimate.outputTokens.toLocaleString()}</dd>
+              </div>
+              <div>
+                <dt>Prompt cost</dt>
+                <dd>{formatMoney(pendingRequest.estimate.promptCost)}</dd>
+              </div>
+              <div>
+                <dt>Completion cost</dt>
+                <dd>{formatMoney(pendingRequest.estimate.completionCost)}</dd>
+              </div>
+              <div>
+                <dt>Total estimate</dt>
+                <dd>{formatMoney(pendingRequest.estimate.totalCost)}</dd>
+              </div>
+            </dl>
+            <div className="button-row">
+              <button className="primary-action" onClick={onConfirmPendingRequest} type="button">
+                Run request
+              </button>
+              <button onClick={onCancelPendingRequest} type="button">
+                Cancel
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }
 
+function bookInitials(title: string) {
+  const words = title
+    .split(/\s+/)
+    .map((word) => word.replace(/[^a-z0-9]/gi, ""))
+    .filter(Boolean);
+  return (words[0]?.[0] ?? "R").toUpperCase() + (words[1]?.[0] ?? "").toUpperCase();
+}
+
 function LibraryView({
   books,
+  bookCovers,
   selectedBookId,
   onImport,
+  onRemove,
   onSelect
 }: {
   books: Book[];
+  bookCovers: Record<string, string | null>;
   selectedBookId: string | null;
   onImport: () => void;
+  onRemove: (bookId: string) => void;
   onSelect: (bookId: string) => void;
 }) {
   return (
     <div className="library-layout">
-      <section>
-        <span className="eyebrow">Library</span>
-        <h2>Imported books</h2>
+      <section className="library-main">
+        <header className="library-header">
+          <div>
+            <span className="eyebrow">Library</span>
+            <h2>Imported books</h2>
+          </div>
+          <button className="primary-action" onClick={onImport} type="button">
+            Import EPUB
+          </button>
+        </header>
+
         {books.length === 0 ? (
-          <div className="library-item">
+          <div className="library-empty">
             <strong>No books yet</strong>
             <span>Import an EPUB to add it to the local library.</span>
             <button className="primary-action" onClick={onImport} type="button">
@@ -1079,29 +2690,55 @@ function LibraryView({
             </button>
           </div>
         ) : (
-          books.map((book) => (
-            <button
-              className={book.id === selectedBookId ? "library-item selected" : "library-item"}
-              key={book.id}
-              onClick={() => onSelect(book.id)}
-              type="button"
-            >
-              <strong>{book.title}</strong>
-              <span>{book.author ?? book.format}</span>
-              <small>{Math.round(book.progressPercent)}% complete</small>
-            </button>
-          ))
+          <div className="library-grid">
+            {books.map((book) => {
+              const coverUrl = bookCovers[book.id];
+              return (
+                <article
+                  className={book.id === selectedBookId ? "book-card selected" : "book-card"}
+                  key={book.id}
+                >
+                  <button
+                    aria-label={`Open ${book.title}`}
+                    className="book-open-target"
+                    onClick={() => onSelect(book.id)}
+                    type="button"
+                  >
+                    <span className="book-cover" aria-hidden="true">
+                      {coverUrl ? (
+                        <img alt="" src={coverUrl} />
+                      ) : (
+                        <span className="book-cover-fallback">
+                          <strong>{bookInitials(book.title)}</strong>
+                          <small>{displayTitle(book.title, 34)}</small>
+                        </span>
+                      )}
+                    </span>
+                    <span className="book-card-copy">
+                      <strong>{displayTitle(book.title, 54)}</strong>
+                      <span>{book.author ?? book.format}</span>
+                    </span>
+                    <span
+                      className="book-progress-track"
+                      aria-label={`${Math.round(book.progressPercent)}% complete`}
+                    >
+                      <span style={{ width: `${book.progressPercent}%` }} />
+                    </span>
+                    <small>{Math.round(book.progressPercent)}% complete</small>
+                  </button>
+                  <button
+                    aria-label={`Remove ${book.title}`}
+                    className="book-remove-button"
+                    onClick={() => onRemove(book.id)}
+                    type="button"
+                  >
+                    Remove
+                  </button>
+                </article>
+              );
+            })}
+          </div>
         )}
-      </section>
-
-      <section>
-        <span className="eyebrow">History</span>
-        <h2>Recent sessions</h2>
-        <div className="library-item">
-          <strong>Reader MVP</strong>
-          <span>Progress is saved as EPUB CFI.</span>
-          <small>Session analytics come next.</small>
-        </div>
       </section>
     </div>
   );
