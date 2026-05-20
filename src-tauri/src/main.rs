@@ -164,14 +164,22 @@ fn app_health() -> AppHealth {
 }
 
 #[tauri::command]
-fn import_epub_book(state: State<'_, AppState>) -> Result<Option<StoredBook>, String> {
+fn import_book(state: State<'_, AppState>) -> Result<Option<StoredBook>, String> {
     let Some(path) = rfd::FileDialog::new()
+        .add_filter("Books", &["epub", "pdf"])
         .add_filter("EPUB books", &["epub"])
+        .add_filter("PDF documents", &["pdf"])
         .pick_file()
     else {
         return Ok(None);
     };
 
+    let format = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_uppercase())
+        .filter(|value| matches!(value.as_str(), "EPUB" | "PDF"))
+        .ok_or_else(|| "Only EPUB and PDF files can be imported".to_string())?;
     let title = path
         .file_stem()
         .and_then(|value| value.to_str())
@@ -182,7 +190,7 @@ fn import_epub_book(state: State<'_, AppState>) -> Result<Option<StoredBook>, St
         id: Uuid::new_v4().to_string(),
         title,
         author: None,
-        format: "EPUB".to_string(),
+        format,
         file_path: path.to_string_lossy().to_string(),
         current_location: None,
         progress_percent: 0.0,
@@ -210,6 +218,11 @@ fn import_epub_book(state: State<'_, AppState>) -> Result<Option<StoredBook>, St
     .map_err(|error| error.to_string())?;
 
     Ok(Some(book))
+}
+
+#[tauri::command]
+fn import_epub_book(state: State<'_, AppState>) -> Result<Option<StoredBook>, String> {
+    import_book(state)
 }
 
 #[tauri::command]
@@ -276,7 +289,10 @@ fn read_book_file(state: State<'_, AppState>, book_id: String) -> Result<String,
 
 #[tauri::command]
 fn read_book_cover(state: State<'_, AppState>, book_id: String) -> Result<Option<String>, String> {
-    let file_path = get_book_path(&state, &book_id)?;
+    let (file_path, format) = get_book_file(&state, &book_id)?;
+    if format != "EPUB" {
+        return Ok(None);
+    }
     let mut archive = open_epub_archive(&file_path)?;
     let opf_path = find_opf_path(&mut archive)?;
     let opf = read_zip_text(&mut archive, &opf_path)?;
@@ -691,11 +707,15 @@ fn map_reading_session(row: &rusqlite::Row) -> rusqlite::Result<ReadingSession> 
 }
 
 fn get_book_path(state: &State<'_, AppState>, book_id: &str) -> Result<String, String> {
+    get_book_file(state, book_id).map(|(file_path, _)| file_path)
+}
+
+fn get_book_file(state: &State<'_, AppState>, book_id: &str) -> Result<(String, String), String> {
     let db = state.db.lock().map_err(|error| error.to_string())?;
     db.query_row(
-        "SELECT file_path FROM books WHERE id = ?1",
+        "SELECT file_path, format FROM books WHERE id = ?1",
         params![book_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .map_err(|error| error.to_string())
 }
@@ -1102,6 +1122,7 @@ fn main() {
             delete_book,
             create_generated_artifact,
             finish_reading_session,
+            import_book,
             import_epub_book,
             list_generated_artifacts,
             list_books,

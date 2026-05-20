@@ -4,7 +4,7 @@ export type Book = {
   id: string;
   title: string;
   author: string | null;
-  format: "EPUB";
+  format: "EPUB" | "PDF";
   filePath: string;
   currentLocation: string | null;
   progressPercent: number;

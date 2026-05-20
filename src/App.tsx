@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import "foliate-js/view.js";
+import * as pdfjsLib from "pdfjs-dist";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
 import { Component, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppView,
@@ -23,6 +25,8 @@ import type {
   ReadingGoal
 } from "./types";
 
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
 const goals: ReadingGoal[] = [
   { id: "minutes", label: "Focused reading", target: "45 min", progress: "25 min complete" },
   { id: "pages", label: "Reading progress", target: "Continue current book", progress: "Tracked by reader location" },
@@ -39,10 +43,10 @@ const initialMessages: CompanionMessage[] = [
 ];
 
 const navItems: Array<{ id: AppView; label: string }> = [
+  { id: "library", label: "Library" },
   { id: "reader", label: "Reader" },
   { id: "session", label: "Session" },
-  { id: "companion", label: "Companion" },
-  { id: "library", label: "Library" }
+  { id: "companion", label: "Companion" }
 ];
 
 const modes: CompanionMode[] = [
@@ -310,6 +314,84 @@ function base64ToArrayBuffer(value: string) {
     bytes[index] = binary.charCodeAt(index);
   }
   return bytes.buffer;
+}
+
+function pageFromPdfLocation(location: string | null) {
+  if (!location) return 1;
+  const match = /^pdf-page:(\d+)$/.exec(location);
+  return match ? Math.max(1, Number(match[1])) : 1;
+}
+
+function pdfSectionHref(pageNumber: number) {
+  return `pdf-page:${pageNumber}`;
+}
+
+function epubPageLabel(view: any, detail: any) {
+  const pageLabel = detail?.pageItem?.label;
+  if (pageLabel !== undefined && pageLabel !== null && String(pageLabel).trim()) {
+    return `Page ${String(pageLabel).trim()}`;
+  }
+
+  const renderedPage = view?.renderer?.page;
+  const renderedPages = view?.renderer?.pages;
+  if (typeof renderedPage === "number" && typeof renderedPages === "number" && renderedPages > 2) {
+    const totalPages = renderedPages - 2;
+    const currentPage = Math.max(1, Math.min(totalPages, renderedPage));
+    return `Page ${currentPage} of ${totalPages}`;
+  }
+
+  return "";
+}
+
+async function loadPdfDocument(book: Book) {
+  const encodedFile = await invoke<string>("read_book_file", { bookId: book.id });
+  const data = new Uint8Array(base64ToArrayBuffer(encodedFile));
+  return pdfjsLib.getDocument({ data }).promise;
+}
+
+async function loadPdfSections(book: Book): Promise<EpubSection[]> {
+  const document = await loadPdfDocument(book);
+  try {
+    return Array.from({ length: document.numPages }, (_, index) => {
+      const pageNumber = index + 1;
+      return {
+        index,
+        id: pdfSectionHref(pageNumber),
+        href: pdfSectionHref(pageNumber),
+        title: `Page ${pageNumber}`
+      };
+    });
+  } finally {
+    await document.destroy();
+  }
+}
+
+async function extractPdfPageText(book: Book, href: string): Promise<EpubSectionText> {
+  const pageNumber = pageFromPdfLocation(href);
+  const document = await loadPdfDocument(book);
+  try {
+    if (pageNumber > document.numPages) {
+      throw new Error("PDF page was not found");
+    }
+    const page = await document.getPage(pageNumber);
+    const content = await page.getTextContent();
+    const text = content.items
+      .map((item) => ("str" in item ? item.str : ""))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    return {
+      index: pageNumber - 1,
+      id: pdfSectionHref(pageNumber),
+      href: pdfSectionHref(pageNumber),
+      title: `Page ${pageNumber}`,
+      text,
+      wordCount: text ? text.split(/\s+/).length : 0
+    };
+  } finally {
+    await document.destroy();
+  }
 }
 
 function displayTitle(title: string, maxLength = 82) {
@@ -713,9 +795,10 @@ export default function App() {
   const [books, setBooks] = useState<Book[]>([]);
   const [bookCovers, setBookCovers] = useState<Record<string, string | null>>({});
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState("Import an EPUB to start reading.");
+  const [statusMessage, setStatusMessage] = useState("Import an EPUB or PDF to start reading.");
   const [isImporting, setIsImporting] = useState(false);
   const [isFocusMode, setIsFocusMode] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [spreadMode, setSpreadMode] = useState<"auto" | "single" | "double">("auto");
   const [readerSettings, setReaderSettings] = useState<ReaderSettings>(loadReaderSettings);
   const [openRouterSettings, setOpenRouterSettings] =
@@ -786,7 +869,7 @@ export default function App() {
         return storedBooks[0]?.id ?? null;
       });
       setStatusMessage(
-        storedBooks.length > 0 ? "Library loaded." : "Import an EPUB to start reading."
+        storedBooks.length > 0 ? "Library loaded." : "Import an EPUB or PDF to start reading."
       );
     } catch (error) {
       setStatusMessage(`Unable to load library: ${String(error)}`);
@@ -799,7 +882,7 @@ export default function App() {
 
   useEffect(() => {
     const missingCoverBooks = books.filter(
-      (book) => !(book.id in bookCovers) && !loadingBookCoversRef.current.has(book.id)
+      (book) => book.format === "EPUB" && !(book.id in bookCovers) && !loadingBookCoversRef.current.has(book.id)
     );
     if (missingCoverBooks.length === 0) return;
 
@@ -953,7 +1036,10 @@ export default function App() {
       setSelectedSectionHref("");
       setSelectedSectionText(null);
       try {
-        const sections = await invoke<EpubSection[]>("list_epub_sections", { bookId: selectedBook.id });
+        const sections =
+          selectedBook.format === "PDF"
+            ? await loadPdfSections(selectedBook)
+            : await invoke<EpubSection[]>("list_epub_sections", { bookId: selectedBook.id });
         if (!isActive) return;
         setEpubSections(sections);
         setSelectedSectionHref((current) => {
@@ -962,7 +1048,7 @@ export default function App() {
         });
       } catch (error) {
         if (isActive) {
-          setStatusMessage(`Unable to load EPUB chapters: ${String(error)}`);
+          setStatusMessage(`Unable to load ${selectedBook.format} sections: ${String(error)}`);
           setEpubSections([]);
           setSelectedSectionHref("");
           setSelectedSectionText(null);
@@ -987,17 +1073,20 @@ export default function App() {
 
       setIsLoadingSection(true);
       try {
-        const sectionText = await invoke<EpubSectionText>("read_epub_section_text", {
-          bookId: selectedBook.id,
-          href: selectedSectionHref
-        });
+        const sectionText =
+          selectedBook.format === "PDF"
+            ? await extractPdfPageText(selectedBook, selectedSectionHref)
+            : await invoke<EpubSectionText>("read_epub_section_text", {
+                bookId: selectedBook.id,
+                href: selectedSectionHref
+              });
         if (isActive) {
           setSelectedSectionText(sectionText);
         }
       } catch (error) {
         if (isActive) {
           setSelectedSectionText(null);
-          setStatusMessage(`Unable to extract chapter text: ${String(error)}`);
+          setStatusMessage(`Unable to extract section text: ${String(error)}`);
         }
       } finally {
         if (isActive) {
@@ -1091,9 +1180,9 @@ export default function App() {
 
   async function importBook() {
     setIsImporting(true);
-    setStatusMessage("Opening EPUB picker...");
+    setStatusMessage("Opening book picker...");
     try {
-      const imported = await invoke<Book | null>("import_epub_book");
+      const imported = await invoke<Book | null>("import_book");
       if (imported) {
         await loadBooks();
         setSelectedBookId(imported.id);
@@ -1113,7 +1202,7 @@ export default function App() {
     const book = books.find((candidate) => candidate.id === bookId);
     if (!book) return;
     const shouldRemove = window.confirm(
-      `Remove "${book.title}" from your Ruddy library? This will not delete the EPUB file from disk.`
+      `Remove "${book.title}" from your Ruddy library? This will not delete the source file from disk.`
     );
     if (!shouldRemove) return;
 
@@ -1414,14 +1503,32 @@ export default function App() {
   }
 
   return (
-    <main className={isFocusMode ? "app-shell focus-mode" : "app-shell"}>
+    <main
+      className={[
+        "app-shell",
+        isFocusMode ? "focus-mode" : "",
+        isSidebarCollapsed ? "sidebar-collapsed" : ""
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
       <aside className="sidebar" aria-label="Primary navigation">
         <div className="brand">
           <span className="brand-mark">R</span>
-          <div>
+          <div className="brand-copy">
             <strong>Ruddy</strong>
             <span>Reading Companion</span>
           </div>
+          <button
+            aria-expanded={!isSidebarCollapsed}
+            aria-label={isSidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="sidebar-toggle"
+            onClick={() => setIsSidebarCollapsed((current) => !current)}
+            title={isSidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            type="button"
+          >
+            {isSidebarCollapsed ? ">" : "<"}
+          </button>
         </div>
 
         <nav className="nav-list">
@@ -1430,9 +1537,11 @@ export default function App() {
               key={item.id}
               className={activeView === item.id ? "nav-item active" : "nav-item"}
               onClick={() => setActiveView(item.id)}
+              title={item.label}
               type="button"
             >
-              {item.label}
+              <span className="nav-item-short">{item.label[0]}</span>
+              <span className="nav-item-label">{item.label}</span>
             </button>
           ))}
         </nav>
@@ -1442,7 +1551,7 @@ export default function App() {
           <h2 title={selectedBook?.title}>
             {selectedBook ? displayTitle(selectedBook.title, 54) : "No book selected"}
           </h2>
-          <p>{selectedBook?.author ?? selectedBook?.format ?? "EPUB reader ready"}</p>
+          <p>{selectedBook?.author ?? selectedBook?.format ?? "Reader ready"}</p>
           <div
             className="progress-track"
             aria-label={`${Math.round(selectedBook?.progressPercent ?? 0)}% complete`}
@@ -1470,7 +1579,7 @@ export default function App() {
             </h1>
           </div>
           <button className="primary-action" disabled={isImporting} onClick={importBook} type="button">
-            {isImporting ? "Importing..." : "Import EPUB"}
+            {isImporting ? "Importing..." : "Import book"}
           </button>
         </header>
 
@@ -1619,13 +1728,25 @@ function ReaderView({
     return (
       <div className="empty-state">
         <span className="eyebrow">Reader</span>
-        <h2>No EPUB imported yet</h2>
-        <p>Import an unprotected EPUB file to begin reading in the desktop app.</p>
+        <h2>No book imported yet</h2>
+        <p>Import an unprotected EPUB or PDF file to begin reading in the desktop app.</p>
         <button className="primary-action" onClick={onImport} type="button">
-          Import EPUB
+          Import book
         </button>
         <small>{statusMessage}</small>
       </div>
+    );
+  }
+
+  if (book.format === "PDF") {
+    return (
+      <PdfReader
+        book={book}
+        isFocusMode={isFocusMode}
+        readerSettings={readerSettings}
+        onFocusToggle={onFocusToggle}
+        onLocationChange={onLocationChange}
+      />
     );
   }
 
@@ -1665,6 +1786,7 @@ function FoliateReader({
   const [isReaderReady, setIsReaderReady] = useState(false);
   const [dragOffset, setDragOffset] = useState(0);
   const [progress, setProgress] = useState(book.progressPercent);
+  const [positionLabel, setPositionLabel] = useState("");
   const effectiveColumnCount = spreadMode === "double" || (spreadMode === "auto" && isFocusMode) ? "2" : "1";
   const readerCss = useMemo(() => buildReaderThemeCss(readerSettings), [readerSettings]);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -1725,6 +1847,7 @@ function FoliateReader({
       const progressPercent =
         typeof detail.fraction === "number" ? Math.round(detail.fraction * 10000) / 100 : progress;
       const location = typeof detail.cfi === "string" ? detail.cfi : "";
+      setPositionLabel(epubPageLabel(view, detail));
       setProgress(progressPercent);
       if (location && location !== lastSavedLocationRef.current) {
         lastSavedLocationRef.current = location;
@@ -1856,7 +1979,12 @@ function FoliateReader({
         <button disabled={!isReaderReady} onClick={movePrevious} type="button">
           Previous
         </button>
-        <span>{readerError ?? `${Math.round(progress)}% complete`}</span>
+        <span>
+          {readerError ??
+            (positionLabel
+              ? `${positionLabel} - ${Math.round(progress)}% complete`
+              : `${Math.round(progress)}% complete`)}
+        </span>
         <button onClick={onFocusToggle} type="button">
           {isFocusMode ? "Exit focus" : "Focus"}
         </button>
@@ -1911,6 +2039,275 @@ function FoliateReader({
   );
 }
 
+function PdfReader({
+  book,
+  isFocusMode,
+  readerSettings,
+  onFocusToggle,
+  onLocationChange
+}: {
+  book: Book;
+  isFocusMode: boolean;
+  readerSettings: ReaderSettings;
+  onFocusToggle: () => void;
+  onLocationChange: (bookId: string, location: string, progressPercent: number) => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const documentRef = useRef<any>(null);
+  const lastSavedLocationRef = useRef("");
+  const [readerStatus, setReaderStatus] = useState("Opening PDF...");
+  const [readerError, setReaderError] = useState<string | null>(null);
+  const [pageCount, setPageCount] = useState(0);
+  const [currentPage, setCurrentPage] = useState(pageFromPdfLocation(book.currentLocation));
+  const [isReaderReady, setIsReaderReady] = useState(false);
+  const [dragOffset, setDragOffset] = useState(0);
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const progress = pageCount > 0 ? Math.round((currentPage / pageCount) * 10000) / 100 : book.progressPercent;
+
+  useEffect(() => {
+    let isActive = true;
+    setIsReaderReady(false);
+    setReaderError(null);
+    setReaderStatus("Opening PDF...");
+    setPageCount(0);
+    setCurrentPage(pageFromPdfLocation(book.currentLocation));
+    documentRef.current = null;
+
+    loadPdfDocument(book)
+      .then((document) => {
+        if (!isActive) return;
+        documentRef.current = document;
+        const initialPage = Math.min(pageFromPdfLocation(book.currentLocation), document.numPages);
+        setPageCount(document.numPages);
+        setCurrentPage(initialPage);
+        setReaderStatus("Reader ready");
+        setIsReaderReady(true);
+      })
+      .catch((error) => {
+        if (!isActive) return;
+        const message = `Unable to open PDF: ${String(error)}`;
+        setReaderStatus(message);
+        setReaderError(message);
+        setIsReaderReady(false);
+      });
+
+    return () => {
+      isActive = false;
+      documentRef.current?.destroy?.();
+      documentRef.current = null;
+    };
+  }, [book.id]);
+
+  useEffect(() => {
+    const document = documentRef.current;
+    const outputCanvas = canvasRef.current;
+    if (!document || !outputCanvas || pageCount === 0) return;
+    const canvas = outputCanvas;
+
+    let isActive = true;
+    let renderTask: { cancel: () => void; promise: Promise<unknown> } | null = null;
+
+    async function renderPage() {
+      try {
+        const page = await document.getPage(currentPage);
+        if (!isActive) return;
+
+        const viewport = page.getViewport({ scale: 1 });
+        const maxWidth = Math.max(360, Math.min(readerSettings.pageWidth, window.innerWidth - 120));
+        const scale = maxWidth / viewport.width;
+        const scaledViewport = page.getViewport({ scale });
+        const pixelRatio = window.devicePixelRatio || 1;
+        const context = canvas.getContext("2d");
+        if (!context) return;
+
+        canvas.width = Math.floor(scaledViewport.width * pixelRatio);
+        canvas.height = Math.floor(scaledViewport.height * pixelRatio);
+        canvas.style.width = `${Math.floor(scaledViewport.width)}px`;
+        canvas.style.height = `${Math.floor(scaledViewport.height)}px`;
+        context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        context.clearRect(0, 0, scaledViewport.width, scaledViewport.height);
+
+        const task = page.render({ canvasContext: context, viewport: scaledViewport });
+        renderTask = task;
+        await task.promise;
+      } catch (error) {
+        if (isActive && !(error instanceof Error && error.name === "RenderingCancelledException")) {
+          setReaderError(`Unable to render PDF page: ${String(error)}`);
+        }
+      }
+    }
+
+    void renderPage();
+    return () => {
+      isActive = false;
+      renderTask?.cancel();
+    };
+  }, [currentPage, pageCount, readerSettings.pageWidth]);
+
+  useEffect(() => {
+    if (!isReaderReady || pageCount === 0) return;
+    const location = pdfSectionHref(currentPage);
+    if (location === lastSavedLocationRef.current) return;
+    lastSavedLocationRef.current = location;
+    onLocationChange(book.id, location, progress);
+    void invoke("update_book_location", {
+      bookId: book.id,
+      location,
+      progressPercent: progress
+    });
+  }, [book.id, currentPage, isReaderReady, onLocationChange, pageCount, progress]);
+
+  function movePrevious() {
+    if (!isReaderReady) return;
+    setCurrentPage((page) => Math.max(1, page - 1));
+  }
+
+  function moveNext() {
+    if (!isReaderReady) return;
+    setCurrentPage((page) => Math.min(pageCount, page + 1));
+  }
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input, textarea, select, [contenteditable='true']")) return;
+
+      if (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ") {
+        event.preventDefault();
+        moveNext();
+      } else if (event.key === "ArrowLeft" || event.key === "PageUp") {
+        event.preventDefault();
+        movePrevious();
+      } else if (event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        onFocusToggle();
+      } else if (event.key === "Escape" && isFocusMode) {
+        event.preventDefault();
+        onFocusToggle();
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isFocusMode, isReaderReady, onFocusToggle, pageCount]);
+
+  function handlePointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (!isReaderReady) return;
+    dragStartRef.current = { x: event.clientX, y: event.clientY };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handlePointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    if (!dragStartRef.current) return;
+    const deltaX = event.clientX - dragStartRef.current.x;
+    const deltaY = event.clientY - dragStartRef.current.y;
+    if (Math.abs(deltaY) > Math.abs(deltaX) * 1.2) return;
+    setDragOffset(Math.max(-90, Math.min(90, deltaX)));
+  }
+
+  function finishPointerGesture(event: React.PointerEvent<HTMLDivElement>) {
+    const start = dragStartRef.current;
+    dragStartRef.current = null;
+    setDragOffset(0);
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture may already be released by the WebView.
+    }
+    if (!start || !isReaderReady) return;
+
+    const deltaX = event.clientX - start.x;
+    const deltaY = event.clientY - start.y;
+    if (Math.abs(deltaY) > Math.abs(deltaX) || Math.abs(deltaX) < 60) return;
+    if (deltaX < 0) moveNext();
+    else movePrevious();
+  }
+
+  function handleReaderClick(event: React.MouseEvent<HTMLDivElement>) {
+    if (!isReaderReady || dragStartRef.current) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = event.clientX - bounds.left;
+    if (x < bounds.width * 0.28) movePrevious();
+    else if (x > bounds.width * 0.72) moveNext();
+  }
+
+  function handleWheel(event: React.WheelEvent<HTMLDivElement>) {
+    if (!isReaderReady) return;
+    const horizontalIntent = Math.abs(event.deltaX) > Math.abs(event.deltaY) || event.shiftKey;
+    if (!horizontalIntent) return;
+    event.preventDefault();
+    if (event.deltaX > 24 || event.deltaY > 24) moveNext();
+    else if (event.deltaX < -24 || event.deltaY < -24) movePrevious();
+  }
+
+  return (
+    <article className="epub-reader">
+      <div className="reader-toolbar">
+        <button disabled={!isReaderReady || currentPage <= 1} onClick={movePrevious} type="button">
+          Previous
+        </button>
+        <span>
+          {readerError ??
+            (pageCount > 0
+              ? `Page ${currentPage} of ${pageCount} - ${Math.round(progress)}% complete`
+              : readerStatus)}
+        </span>
+        <button onClick={onFocusToggle} type="button">
+          {isFocusMode ? "Exit focus" : "Focus"}
+        </button>
+        <button disabled={!isReaderReady || currentPage >= pageCount} onClick={moveNext} type="button">
+          Next
+        </button>
+      </div>
+      <div
+        className="epub-viewport pdf-viewport"
+        onClick={handleReaderClick}
+        onPointerCancel={finishPointerGesture}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishPointerGesture}
+        onWheel={handleWheel}
+      >
+        <div
+          className="reader-drag-feedback"
+          style={{
+            opacity: Math.min(0.28, Math.abs(dragOffset) / 260),
+            transform: `translateX(${dragOffset / 4}px)`
+          }}
+        />
+        <button
+          aria-label="Previous page"
+          className="reader-hit-zone previous"
+          disabled={!isReaderReady || currentPage <= 1}
+          onClick={(event) => {
+            event.stopPropagation();
+            movePrevious();
+          }}
+          type="button"
+        />
+        <button
+          aria-label="Next page"
+          className="reader-hit-zone next"
+          disabled={!isReaderReady || currentPage >= pageCount}
+          onClick={(event) => {
+            event.stopPropagation();
+            moveNext();
+          }}
+          type="button"
+        />
+        <div className="pdf-page-shell">
+          <canvas aria-label={`PDF page ${currentPage}`} className="pdf-page-canvas" ref={canvasRef} />
+        </div>
+        {(!isReaderReady || readerError) && (
+          <div className={readerError ? "reader-loading error" : "reader-loading"}>
+            {readerStatus}
+          </div>
+        )}
+      </div>
+    </article>
+  );
+}
+
 function ReaderControlPanel({
   book,
   isFocusMode,
@@ -1950,78 +2347,84 @@ function ReaderControlPanel({
           {isFocusMode ? "Exit focus" : "Focus reader"}
         </button>
         <button onClick={onImport} type="button">
-          Import EPUB
+          Import book
         </button>
       </div>
 
-      <label className="control-field">
-        Page layout
-        <select value={spreadMode} onChange={(event) => onSpreadModeChange(event.target.value as "auto" | "single" | "double")}>
-          <option value="auto">Auto spread in focus</option>
-          <option value="single">Single page</option>
-          <option value="double">Double page</option>
-        </select>
-      </label>
+      {book?.format !== "PDF" && (
+        <label className="control-field">
+          Page layout
+          <select value={spreadMode} onChange={(event) => onSpreadModeChange(event.target.value as "auto" | "single" | "double")}>
+            <option value="auto">Auto spread in focus</option>
+            <option value="single">Single page</option>
+            <option value="double">Double page</option>
+          </select>
+        </label>
+      )}
 
       <section className="reader-customization" aria-label="Reader customization">
         <span className="eyebrow">Customize</span>
 
-        <label className="control-field">
-          Theme
-          <select
-            value={readerSettings.theme}
-            onChange={(event) => updateReaderSettings({ theme: event.target.value as ReaderTheme })}
-          >
-            <option value="dark">Dark</option>
-            <option value="monochrome">Monochrome</option>
-            <option value="sepia">Sepia</option>
-            <option value="matrix">Matrix</option>
-          </select>
-        </label>
+        {book?.format !== "PDF" && (
+          <>
+            <label className="control-field">
+              Theme
+              <select
+                value={readerSettings.theme}
+                onChange={(event) => updateReaderSettings({ theme: event.target.value as ReaderTheme })}
+              >
+                <option value="dark">Dark</option>
+                <option value="monochrome">Monochrome</option>
+                <option value="sepia">Sepia</option>
+                <option value="matrix">Matrix</option>
+              </select>
+            </label>
+
+            <label className="control-field">
+              Font
+              <select
+                value={readerSettings.font}
+                onChange={(event) => updateReaderSettings({ font: event.target.value as ReaderFont })}
+              >
+                <option value="serif">Serif</option>
+                <option value="sans">Sans</option>
+                <option value="friendly">Friendly</option>
+              </select>
+            </label>
+
+            <label className="control-field">
+              Text size
+              <span className="range-value">{readerSettings.textSize}px</span>
+              <input
+                max="28"
+                min="14"
+                onChange={(event) => updateReaderSettings({ textSize: Number(event.target.value) })}
+                type="range"
+                value={readerSettings.textSize}
+              />
+            </label>
+
+            <label className="control-field">
+              Line height
+              <span className="range-value">{readerSettings.lineHeight.toFixed(2)}</span>
+              <input
+                max="2"
+                min="1.2"
+                onChange={(event) => updateReaderSettings({ lineHeight: Number(event.target.value) })}
+                step="0.05"
+                type="range"
+                value={readerSettings.lineHeight}
+              />
+            </label>
+          </>
+        )}
 
         <label className="control-field">
-          Font
-          <select
-            value={readerSettings.font}
-            onChange={(event) => updateReaderSettings({ font: event.target.value as ReaderFont })}
-          >
-            <option value="serif">Serif</option>
-            <option value="sans">Sans</option>
-            <option value="friendly">Friendly</option>
-          </select>
-        </label>
-
-        <label className="control-field">
-          Text size
-          <span className="range-value">{readerSettings.textSize}px</span>
-          <input
-            max="28"
-            min="14"
-            onChange={(event) => updateReaderSettings({ textSize: Number(event.target.value) })}
-            type="range"
-            value={readerSettings.textSize}
-          />
-        </label>
-
-        <label className="control-field">
-          Line height
-          <span className="range-value">{readerSettings.lineHeight.toFixed(2)}</span>
-          <input
-            max="2"
-            min="1.2"
-            onChange={(event) => updateReaderSettings({ lineHeight: Number(event.target.value) })}
-            step="0.05"
-            type="range"
-            value={readerSettings.lineHeight}
-          />
-        </label>
-
-        <label className="control-field">
-          Page width
+          {book?.format === "PDF" ? "Page zoom" : "Page width"}
           <span className="range-value">{readerSettings.pageWidth}px</span>
           <input
-            max="980"
-            min="520"
+            max={book?.format === "PDF" ? "1200" : "980"}
+            min={book?.format === "PDF" ? "360" : "520"}
             onChange={(event) => updateReaderSettings({ pageWidth: Number(event.target.value) })}
             step="20"
             type="range"
@@ -2029,15 +2432,17 @@ function ReaderControlPanel({
           />
         </label>
 
-        <button onClick={() => onReaderSettingsChange(defaultReaderSettings)} type="button">
-          Reset reader settings
-        </button>
+        {book?.format !== "PDF" && (
+          <button onClick={() => onReaderSettingsChange(defaultReaderSettings)} type="button">
+            Reset reader settings
+          </button>
+        )}
       </section>
 
       <dl>
         <div>
           <dt>Book</dt>
-          <dd title={book?.title}>{book ? displayTitle(book.title, 64) : "Import an EPUB"}</dd>
+          <dd title={book?.title}>{book ? displayTitle(book.title, 64) : "Import an EPUB or PDF"}</dd>
         </div>
         <div>
           <dt>Shortcuts</dt>
@@ -2234,10 +2639,10 @@ function CompanionView({
   onSectionChange: (href: string) => void;
 }) {
   const chapterStatus = isLoadingSection
-    ? "Loading chapter text..."
+    ? "Loading section text..."
     : selectedSectionText
       ? `${selectedSectionText.wordCount.toLocaleString()} words loaded`
-      : "No chapter text loaded";
+      : "No section text loaded";
   const selectedArtifactIndex = selectedArtifact
     ? generatedArtifacts.findIndex((artifact) => artifact.id === selectedArtifact.id) + 1
     : 0;
@@ -2370,7 +2775,7 @@ function CompanionView({
             <span className="generation-spinner" />
             <div>
               <strong>Generating {activeGenerationLabel || "artifact"}</strong>
-              <small>Reading the chapter, removing filler, and preparing a saved artifact.</small>
+              <small>Reading the selected section, removing filler, and preparing a saved artifact.</small>
             </div>
           </div>
         )}
@@ -2403,14 +2808,14 @@ function CompanionView({
 
       <section className="generation-dock" aria-label="Generate a new artifact">
         <label>
-          Chapter
+          Section
           <select
             value={selectedSectionHref}
             onChange={(event) => onSectionChange(event.target.value)}
             disabled={epubSections.length === 0}
           >
             {epubSections.length === 0 ? (
-              <option value="">No chapters loaded</option>
+              <option value="">No sections loaded</option>
             ) : (
               epubSections.map((section) => (
                 <option key={section.href} value={section.href}>
@@ -2677,16 +3082,16 @@ function LibraryView({
             <h2>Imported books</h2>
           </div>
           <button className="primary-action" onClick={onImport} type="button">
-            Import EPUB
+            Import book
           </button>
         </header>
 
         {books.length === 0 ? (
           <div className="library-empty">
             <strong>No books yet</strong>
-            <span>Import an EPUB to add it to the local library.</span>
+            <span>Import an EPUB or PDF to add it to the local library.</span>
             <button className="primary-action" onClick={onImport} type="button">
-              Import EPUB
+              Import book
             </button>
           </div>
         ) : (
